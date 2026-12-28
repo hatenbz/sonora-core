@@ -564,17 +564,24 @@ impl PlexClient {
         Ok(songs.into_iter().map(|item| self.track(item)).collect())
     }
 
-    /// The releases of an artist, with the kind and the number of tracks of each.
+    /// The releases of an artist, with the kind and the number of tracks of each. They are read from
+    /// the library section, since the children of an artist can leave out singles, EPs, live albums
+    /// and compilations. An artist of another library, which a playlist can lead to, has nothing
+    /// there and is read by its children.
     async fn artist_albums(&self, artist_id: &str) -> Result<Vec<Album>> {
         let mut items = self
             .listing(
-                &format!(
-                    "/library/metadata/{}/children",
-                    escape::component(artist_id)
-                ),
-                &[],
+                &self.section("/all"),
+                &[("type", ALBUMS), ("artist.id", artist_id)],
             )
             .await?;
+        if items.is_empty() {
+            let children = format!(
+                "/library/metadata/{}/children",
+                escape::component(artist_id)
+            );
+            items = self.listing(&children, &[]).await?;
+        }
         if let Err(error) = self.complete(&mut items).await {
             log::warn!("plex: cannot read the kinds of the artist's releases: {error:#}");
         }
