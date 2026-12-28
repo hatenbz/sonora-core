@@ -26,7 +26,7 @@ use wire::{AskCode, Enter, Entered, Synced};
 
 pub use archive::history::Favorite;
 pub use browser::Browser;
-pub use friends::{befriend, dismiss, friends, invite, unfriend};
+pub use friends::{befriend, dismiss, friends, invite, named, unfriend};
 pub use live::{News, follow, introduce, order, pass_orders, take};
 pub use now::{GAP, Now, Told, pass_on};
 pub use wire::{
