@@ -34,6 +34,10 @@ pub enum News {
     Elsewhere(Option<Box<Elsewhere>>),
     /// Another device goes on with the music, so this one pauses.
     Taken,
+    /// The friends, what they asked or an invitation of theirs changed.
+    Friends,
+    /// A friend plays something else.
+    Activity,
 }
 
 /// Tells the news of the account for as long as `member` is signed in, and comes back once the device
@@ -91,6 +95,8 @@ async fn listen(member: &Member, mut tell: impl FnMut(News)) -> Result<()> {
             match name.as_str() {
                 "history" => tell(News::History),
                 "taken" => tell(News::Taken),
+                "friends" => tell(News::Friends),
+                "activity" => tell(News::Activity),
                 "playing" => {
                     let elsewhere =
                         serde_json::from_str(&data).context("cannot read what plays elsewhere")?;

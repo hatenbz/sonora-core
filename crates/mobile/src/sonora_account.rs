@@ -276,6 +276,8 @@ impl Following {
                 }
                 self.turn(found.map(|found| (*found, Instant::now())));
             }
+            // the phones show no friends
+            News::Friends | News::Activity => {}
             News::Taken => {
                 if let Some(hands) = self.hands.get() {
                     (hands.pause)();

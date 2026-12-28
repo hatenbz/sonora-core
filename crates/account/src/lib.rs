@@ -2,6 +2,7 @@
 //! and the one it holds the same. It is an account of its own and works whichever provider is signed
 //! in, or none. No UI toolkit underneath.
 
+mod friends;
 mod live;
 mod now;
 
@@ -18,9 +19,12 @@ use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use wire::{Artist, AskCode, Enter, Entered, Synced};
 
+pub use friends::{befriend, dismiss, friends, invite, unfriend};
 pub use live::{News, follow, take};
 pub use now::{GAP, Now, Told, pass_on};
-pub use wire::{Elsewhere, MOST_NEXT, Playing, Song};
+pub use wire::{
+    Asked, Elsewhere, Friend, Friends, Heard, Invited, MOST_NEXT, Person, Playing, Song,
+};
 
 /// The official server.
 pub const OFFICIAL: &str = "https://dev.sono.rs";

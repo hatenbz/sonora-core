@@ -190,8 +190,9 @@ pub struct Playing {
 /// What another device of the listener plays or paused, as the `playing` event of `GET /api/live` tells
 /// it. The event holds `null` when there is nothing to go on with.
 ///
-/// The connection stays open. Its other events are `history`, once the history changed elsewhere, and
-/// `taken`, once another device called `POST /api/playing/take` to go on with the music.
+/// The connection stays open. Its other events are `history`, once the history changed elsewhere,
+/// `taken`, once another device called `POST /api/playing/take` to go on with the music, `friends`, once
+/// [`Friends`] holds other people or invitations, and `activity`, once a friend plays something else.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Elsewhere {
     pub song: Song,
@@ -206,6 +207,91 @@ pub struct Elsewhere {
     /// [`Playing::began`] of that device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub began: Option<i64>,
+}
+
+/// Another listener, as their friends see them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Person {
+    pub name: String,
+    /// What `GET /api/faces/{face}` answers their picture to. Only a public profile has one.
+    #[serde(default)]
+    pub face: Option<String>,
+    /// Whether anyone may see their page.
+    #[serde(default)]
+    pub open: bool,
+    /// A line they wrote about themselves, or nothing.
+    #[serde(default)]
+    pub status: String,
+}
+
+/// What a friend plays.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heard {
+    /// The song without the ids of its provider, which a friend is not told.
+    pub song: Song,
+    /// When it was at its beginning, in milliseconds since the epoch.
+    #[serde(default)]
+    pub started: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Friend {
+    #[serde(flatten)]
+    pub person: Person,
+    #[serde(default)]
+    pub now: Option<Heard>,
+}
+
+/// A friend's invitation to their Sonora Session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invited {
+    #[serde(flatten)]
+    pub person: Person,
+    /// The code to join with.
+    pub code: String,
+    /// When it was sent, in milliseconds since the epoch. The server forgets it after half an hour.
+    pub at: i64,
+}
+
+/// `GET /api/friends`: the friends and what waits for an answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Friends {
+    /// Whoever plays something comes first.
+    pub friends: Vec<Friend>,
+    /// Those who asked the listener.
+    pub asking: Vec<Person>,
+    /// Those the listener asked. One with a private profile is left out.
+    pub asked: Vec<Person>,
+    /// The newest first.
+    pub invites: Vec<Invited>,
+}
+
+/// The answer to `PUT /api/friends/{name}`, which asks someone or accepts what they asked. `DELETE`
+/// undoes either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Befriended {
+    pub state: Asked,
+}
+
+/// What became of asking someone to be a friend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Asked {
+    /// They had asked too, so both are friends now.
+    Friends,
+    /// They are to answer.
+    Asked,
+    /// Nobody goes by the name, or they keep their profile private and were asked all the same. The
+    /// server does not tell which.
+    Unknown,
+}
+
+/// `POST /api/friends/{name}/invite`: invites a friend to a Sonora Session. `DELETE` forgets the
+/// invitation that friend sent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Invitation {
+    pub code: String,
 }
 
 #[cfg(test)]
