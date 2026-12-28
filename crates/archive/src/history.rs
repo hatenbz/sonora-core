@@ -87,6 +87,14 @@ impl Store {
         if self.insert(&connection, scope, provider, track, played_at)?
             && let Some(id) = &track.id
         {
+            // a play that began on another device and goes on here
+            connection
+                .execute(
+                    "DELETE FROM plays
+                     WHERE scope = ? AND provider = ? AND track_id = ? AND played_at = ?",
+                    params![ELSEWHERE, provider, id.to_string(), played_at],
+                )
+                .context("cannot take over a play")?;
             note(
                 &connection,
                 Change::Played,

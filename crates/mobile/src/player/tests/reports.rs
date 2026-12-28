@@ -296,6 +296,7 @@ async fn the_music_of_another_device_goes_on_where_it_is_with_the_songs_after_it
         slug: "one".into(),
         tracks: songs(&["a", "b", "c"]),
         at,
+        began: Some(7_000),
     });
     assert_eq!(rig.deck.position, at);
     let id = rig.deck.current_id();
@@ -306,4 +307,21 @@ async fn the_music_of_another_device_goes_on_where_it_is_with_the_songs_after_it
     };
     let next: Vec<_> = playing.next.iter().map(|song| song.name.as_str()).collect();
     assert_eq!((playing.position_ms, next), (60_000, vec!["b", "c"]));
+    assert_eq!(playing.began, Some(7_000));
+}
+
+#[tokio::test]
+async fn the_song_that_comes_back_goes_on_in_its_own_queue() {
+    let mut rig = Rig::new();
+    rig.album(&["a", "b"], 0).reaches(5).send(Command::Pause);
+    let at = Duration::from_secs(90);
+    rig.send(Command::Continue {
+        slug: "one".into(),
+        tracks: songs(&["a", "z"]),
+        at,
+        began: Some(7_000),
+    });
+    assert_eq!((rig.deck.position, rig.deck.wants_play), (at, true));
+    let next = rig.deck.order.upcoming().next().unwrap();
+    assert_eq!(next.name, "b");
 }

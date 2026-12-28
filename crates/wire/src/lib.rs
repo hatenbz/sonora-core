@@ -182,6 +182,9 @@ pub struct Playing {
     /// The songs after it, for another device that goes on from here. At most [`MOST_NEXT`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<Song>,
+    /// When the play began, as the history knows it. A song another device goes on with is still that play.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub began: Option<i64>,
 }
 
 /// What another device of the listener plays or paused, as the `playing` event of `GET /api/live` tells
@@ -200,6 +203,9 @@ pub struct Elsewhere {
     pub playing: bool,
     #[serde(default)]
     pub next: Vec<Song>,
+    /// [`Playing::began`] of that device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub began: Option<i64>,
 }
 
 #[cfg(test)]

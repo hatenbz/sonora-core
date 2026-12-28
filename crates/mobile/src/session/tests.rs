@@ -415,7 +415,7 @@ async fn each_profile_has_plays_of_its_own_and_the_first_one_takes_the_old() {
         name: name.into(),
         ..Default::default()
     };
-    history.note("scripted", track("before the update"));
+    history.note("scripted", track("before the update"), None);
 
     let service = Scripted::new([Reply::Session, Reply::Session, Reply::Offline]);
     let accounts = Accounts::of(vec![service.clone()]);
@@ -428,7 +428,11 @@ async fn each_profile_has_plays_of_its_own_and_the_first_one_takes_the_old() {
 
     *service.who.lock().unwrap() = Some("bob");
     accounts.restore("scripted").await.unwrap();
-    history.note(&accounts.scope("scripted").unwrap(), track("bob's own"));
+    history.note(
+        &accounts.scope("scripted").unwrap(),
+        track("bob's own"),
+        None,
+    );
     assert_eq!(history.names("scripted:ada"), ["before the update"]);
     assert_eq!(history.names("scripted:bob"), ["bob's own"]);
 

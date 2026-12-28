@@ -325,6 +325,13 @@ pub(crate) enum Command {
         slug: String,
         tracks: Vec<music::Track>,
         at: Duration,
+        /// When the play began there, as the history knows it.
+        began: Option<i64>,
+    },
+    /// Fetches a song another device plays, so it starts at once when the listener goes on with it.
+    Warm {
+        slug: String,
+        id: TrackId,
     },
     /// Plays a collection, in a random order with `shuffled`. It opens with the song at `opener`,
     /// or with one the player picks.
@@ -720,6 +727,8 @@ struct Deck {
     noted: Option<(String, TrackId)>,
     /// The play the history was told of last, until it is over.
     made: Option<Made>,
+    /// The song that goes on here from another device and when its play began there.
+    goes_on: Option<(TrackId, i64)>,
     listener: Arc<dyn Listener>,
     shown: Arc<Mutex<Shown>>,
     commands: UnboundedSender<Command>,
@@ -858,6 +867,7 @@ impl Deck {
             written: None,
             noted: None,
             made: None,
+            goes_on: None,
             listener,
             shown,
             commands,
@@ -1000,9 +1010,12 @@ impl Deck {
         };
         let jumped = playing.is_some() && std::mem::take(&mut self.jumped);
         let (now, listened) = (self.now(), self.streams.listened());
-        self.reports.follow(playing, jumped, now, listened, || {
-            ahead(&self.order, &self.guests, self.slug.as_deref())
-        });
+        self.reports
+            .follow(playing, jumped, now, listened, || account::Playing {
+                next: ahead(&self.order, &self.guests, self.slug.as_deref()),
+                began: self.made.as_ref().map(|made| made.at),
+                ..Default::default()
+            });
         self.count_play();
         self.pass_sections();
         self.wind_down();
@@ -1023,11 +1036,26 @@ impl Deck {
                 index,
                 origin,
             } => self.play(slug, tracks, index, origin),
-            Command::Continue { slug, tracks, at } => {
-                if let Some(track) = self.queue_up(slug, tracks, 0, None) {
+            Command::Continue {
+                slug,
+                tracks,
+                at,
+                began,
+            } => {
+                let same = self.playing_slug().as_ref() == Some(&slug)
+                    && tracks
+                        .first()
+                        .is_some_and(|track| track.id == self.current_id());
+                if same {
+                    // The song came from this queue, which is worth more than what was told of it.
+                    self.seek(at);
+                    self.resume();
+                } else if let Some(track) = self.queue_up(slug, tracks, 0, None) {
                     self.load_at(&track, at, Start::Chosen);
+                    self.goes_on = track.id.zip(began);
                 }
             }
+            Command::Warm { slug, id } => self.warm(&slug, &id),
             Command::PlayAny {
                 slug,
                 tracks,
@@ -2009,6 +2037,20 @@ impl Deck {
         }
     }
 
+    /// Has the engine fetch a song that is not in the queue, while nothing plays here.
+    fn warm(&mut self, slug: &str, id: &TrackId) {
+        let idle = matches!(self.status, Status::Idle | Status::Paused);
+        let ours = self.playing_slug().as_deref() == Some(slug);
+        if !idle || !ours || self.remote().is_some() || self.current_id().as_ref() == Some(id) {
+            return;
+        }
+        if let Some(engine) = self.engine()
+            && let Err(error) = engine.player.preload(id, false)
+        {
+            log::debug!("player: cannot preload {id}: {error:#}");
+        }
+    }
+
     /// Puts the playing track into the history, unless it is still the one put there last.
     fn note_play(&mut self) {
         let playing = self.playing_slug().zip(self.current_id());
@@ -2016,12 +2058,15 @@ impl Deck {
             return;
         }
         self.noted = playing;
+        let goes_on = self.goes_on.take();
         if let (Some(slug), Some(track)) = (self.playing_slug(), self.order.current()) {
+            let began = goes_on.filter(|(id, _)| Some(id) == track.id.as_ref());
+            let began = began.map(|(_, at)| at);
             self.made = self.accounts.scope(&slug).and_then(|scope| {
                 Some(Made {
                     slug: slug.clone(),
                     id: track.id.clone()?,
-                    at: self.history.note(&scope, track.clone()),
+                    at: self.history.note(&scope, track.clone(), began),
                     counted: false,
                 })
             });

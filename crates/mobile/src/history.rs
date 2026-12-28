@@ -214,9 +214,10 @@ impl History {
         self.write("hand the plays over", move |store| store.claim(&slug, &own));
     }
 
-    /// Writes down that `track` plays now, and answers with the time the log knows the play by.
-    pub fn note(&self, scope: &str, track: Track) -> i64 {
-        let (scope, at) = (scope.to_owned(), now());
+    /// Writes down that `track` plays now, and answers with the time the log knows the play by. That is
+    /// `began` for a play that goes on here from another device.
+    pub fn note(&self, scope: &str, track: Track, began: Option<i64>) -> i64 {
+        let (scope, at) = (scope.to_owned(), began.unwrap_or_else(now));
         self.change("save a play", move |store| {
             store.save(&scope, slug_of(&scope), &track, at)
         });
@@ -454,8 +455,8 @@ mod tests {
             true,
         );
         history.opened("youtube", heard).await.unwrap();
-        history.note("youtube", song("b", None));
-        history.note("apple", song("a", None));
+        history.note("youtube", song("b", None), None);
+        history.note("apple", song("a", None), None);
         let plays = history.plays_of("youtube", "a").await.unwrap();
         assert_eq!(plays, (2, Some(9_000)));
         assert_eq!(history.plays_of("youtube", "c").await.unwrap(), (0, None));
@@ -465,10 +466,10 @@ mod tests {
     async fn every_play_is_listed_and_the_providers_songs_follow() {
         let (history, _) = fresh("folds");
         for id in ["a", "b", "a"] {
-            history.note("youtube", song(id, None));
+            history.note("youtube", song(id, None), None);
             std::thread::sleep(Duration::from_millis(3));
         }
-        history.note("apple", song("other", None));
+        history.note("apple", song("other", None), None);
         let heard = page(vec![song("b", Some(9)), song("c", Some(9))], None, false);
         let log = history.opened("youtube", heard).await.unwrap();
         // The two plays of one song within a second are one line of the list.
@@ -532,7 +533,7 @@ mod tests {
                 .is_empty()
         );
         std::thread::sleep(Duration::from_millis(3));
-        history.note("deezer", song("a", None));
+        history.note("deezer", song("a", None), None);
         assert_eq!(
             history.opened("deezer", heard()).await.unwrap().plays.len(),
             1
@@ -665,7 +666,7 @@ mod tests {
         };
         history.opened("deezer", heard()).await.unwrap();
         history.remove("deezer", "gone");
-        history.note("deezer-2", song("beside", None));
+        history.note("deezer-2", song("beside", None), None);
         history.claim("deezer", "ada");
         history.claim("deezer", "bob");
         assert_eq!(history.names("deezer:ada"), ["old"]);
@@ -716,7 +717,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        history.note("youtube:ada", song("a", None));
+        history.note("youtube:ada", song("a", None), None);
         history.leave("youtube");
         assert_eq!(
             (

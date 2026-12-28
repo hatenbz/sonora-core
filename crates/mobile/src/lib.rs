@@ -388,8 +388,18 @@ impl Sonora {
             ),
             listener,
         );
-        let pauser = player.clone();
-        following.pauses_with(move || pauser.send(player::Command::Aside));
+        let (pauser, warmer) = (player.clone(), player.clone());
+        let (signed, link) = (accounts.clone(), network.clone());
+        following.take_hands(sonora_account::Hands {
+            pause: Box::new(move || pauser.send(player::Command::Aside)),
+            warm: Box::new(move |song| {
+                let slug = signed.slug_like(&song.provider);
+                let id = account::track(song).id;
+                if let (Some(slug), Some(id), false) = (slug, id, link.link().metered) {
+                    warmer.send(player::Command::Warm { slug, id });
+                }
+            }),
+        });
         log::info!(
             "core: started with {} providers",
             accounts.providers().len()

@@ -266,9 +266,17 @@ impl Handle {
                 slug,
                 tracks,
                 at: place,
+                ..
             } => {
-                let at = self.start(playback, slug, tracks, 0, &None, at);
-                playback.position_ms = place.as_millis() as u64;
+                let same = playback.track.as_ref().is_some_and(|shown| {
+                    let id = tracks.first().and_then(music::Track::provider_id);
+                    shown.provider == *slug && Some(shown.id.as_str()) == id
+                });
+                let at = match same {
+                    true => self.foresee(shown, playback, at, &Command::Resume),
+                    false => self.start(playback, slug, tracks, 0, &None, at),
+                };
+                playback.position_ms = millis(*place);
                 return at;
             }
             Command::PlayAny {

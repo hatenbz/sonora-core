@@ -81,6 +81,14 @@ pub trait SonoraAccountWatcher: Send + Sync {
     fn elsewhere(&self);
 }
 
+/// What the account may ask of the player.
+pub(crate) struct Hands {
+    /// Stops the music, since another device goes on with it.
+    pub pause: Box<dyn Fn() + Send + Sync>,
+    /// Fetches a song another device plays, in case the listener goes on with it here.
+    pub warm: Box<dyn Fn(&account::Song) + Send + Sync>,
+}
+
 struct State {
     member: Option<Arc<Member>>,
     sync: HistorySync,
@@ -102,8 +110,8 @@ pub(crate) struct Following {
     members: watch::Sender<u64>,
     /// What another device plays and when it was told.
     elsewhere: Mutex<Option<(Elsewhere, Instant)>>,
-    /// Pauses the player.
-    pause: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// What moves the player.
+    hands: OnceLock<Hands>,
     watcher: Mutex<Option<Arc<dyn SonoraAccountWatcher>>>,
 }
 
@@ -135,7 +143,7 @@ impl Following {
             front: watch::Sender::new(false),
             members: watch::Sender::default(),
             elsewhere: Mutex::default(),
-            pause: OnceLock::new(),
+            hands: OnceLock::new(),
             watcher: Mutex::default(),
         };
         following.sync_now();
@@ -194,9 +202,9 @@ impl Following {
         }
     }
 
-    /// Has `pause` stop the music once another device goes on with it. Called once.
-    pub fn pauses_with(&self, pause: impl Fn() + Send + Sync + 'static) {
-        self.pause.set(Box::new(pause)).ok();
+    /// Takes what moves the player. Called once.
+    pub fn take_hands(&self, hands: Hands) {
+        self.hands.set(hands).ok();
     }
 
     /// Keeps a connection to the account open while the app is in front or plays, over which it tells
@@ -260,10 +268,17 @@ impl Following {
                     .send_if_modified(|(now, _)| matches!(now, Now::Playing(_)));
             }
             News::History => self.sync_now(),
-            News::Elsewhere(found) => self.turn(found.map(|found| (*found, Instant::now()))),
+            News::Elsewhere(found) => {
+                if let (Some(found), Some(hands), true) =
+                    (&found, self.hands.get(), *self.front.borrow())
+                {
+                    (hands.warm)(&found.song);
+                }
+                self.turn(found.map(|found| (*found, Instant::now())));
+            }
             News::Taken => {
-                if let Some(pause) = self.pause.get() {
-                    pause();
+                if let Some(hands) = self.hands.get() {
+                    (hands.pause)();
                 }
             }
         }
@@ -542,6 +557,7 @@ impl Sonora {
             slug,
             tracks,
             at: Duration::from_millis(found.position_ms),
+            began: found.began,
         }))
     }
 }
@@ -571,7 +587,7 @@ mod tests {
             name: "a".into(),
             ..Default::default()
         };
-        history.note("deezer:ada", track);
+        history.note("deezer:ada", track, None);
         let following = Following::of(history.clone(), None);
         assert!(!history.ask(|store| store.follows()).await.unwrap());
         assert_eq!(following.account(), None);

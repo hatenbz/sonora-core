@@ -237,14 +237,15 @@ impl Reports {
     }
 
     /// Follows the song after every change. `playing` is nothing while it loads, `jumped` says that
-    /// a seek landed and `listened` is how long it was heard so far. `next` lists the songs after it.
+    /// a seek landed and `listened` is how long it was heard so far. `more` is what
+    /// else the Sonora account is told of it.
     pub fn follow(
         &mut self,
         playing: Option<bool>,
         jumped: bool,
         position: Duration,
         listened: Duration,
-        next: impl FnOnce() -> Vec<account::Song>,
+        more: impl FnOnce() -> account::Playing,
     ) {
         let (Some(heard), Some(playing)) = (&mut self.heard, playing) else {
             return;
@@ -259,7 +260,7 @@ impl Reports {
                 },
                 position,
             );
-            self.show(playing.then_some(position), next);
+            self.show(playing.then_some(position), more);
         } else if playing && heard.told.elapsed() >= BEAT {
             self.report(Report::Progress, position);
         }
@@ -374,14 +375,14 @@ impl Reports {
     }
 
     /// Shows the play to the services at a position, or takes it back.
-    fn show(&mut self, position: Option<Duration>, next: impl FnOnce() -> Vec<account::Song>) {
+    fn show(&mut self, position: Option<Duration>, more: impl FnOnce() -> account::Playing) {
         let Some(heard) = &self.heard else { return };
         self.told = position.is_some();
         (self.teller)(match position {
             Some(position) => account::Now::Playing(Box::new(account::Playing {
                 song: Some(heard.song.clone()),
                 position_ms: position.as_millis() as u64,
-                next: next(),
+                ..more()
             })),
             None => account::Now::Paused,
         });
