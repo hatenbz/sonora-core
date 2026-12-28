@@ -729,7 +729,8 @@ async fn engine_loop<F: Fetch>(
                         }
                     }
                     Command::Preload { id, segue } => {
-                        if current.is_none() || current.as_ref() == Some(&id) {
+                        // a segue has nothing to join before the first track
+                        if (segue && current.is_none()) || current.as_ref() == Some(&id) {
                             continue;
                         }
                         discard_spoiled(fetch.as_ref(), &mut ahead);
@@ -1981,6 +1982,20 @@ mod tests {
             fetch.loads_of(&two) == 2
         })
         .await;
+    }
+
+    /// A track may be fetched ahead before anything was played, as one another device plays.
+    #[tokio::test]
+    async fn a_preload_before_the_first_track_is_what_plays() {
+        let fetch = Clips::default();
+        let (player, _events) = start(fetch.clone(), config());
+        let (one, two) = (TrackId::from("one"), TrackId::from("two"));
+        player.preload(&one, false).unwrap();
+        fetch.fetched(&one, 1).await;
+        player.load_paused_at(&one, Duration::ZERO).unwrap();
+        player.preload(&two, false).unwrap();
+        fetch.fetched(&two, 1).await;
+        assert_eq!(fetch.loads_of(&one), 1);
     }
 
     /// A track lined up for a gapless join that broke before the join is not joined. The track
