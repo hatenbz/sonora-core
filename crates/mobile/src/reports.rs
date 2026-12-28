@@ -46,6 +46,9 @@ pub(crate) trait Scrobblers: Send + Sync {
     fn judged(&self, id: &str, account: &Account, outcome: &anyhow::Result<()>) -> bool;
 }
 
+/// Tells the listener's Sonora account what plays, or that nothing does.
+pub(crate) type Teller = Arc<dyn Fn(account::Playing) + Send + Sync>;
+
 /// One state report on its way to the provider that served the song.
 type Reported = (Arc<dyn MusicApi>, String, Report, Duration);
 
@@ -59,6 +62,8 @@ struct Heard {
     api: Arc<dyn MusicApi>,
     /// The listen it makes, or nothing for a song without a name or an artist.
     play: Option<Play>,
+    /// The song as the Sonora account is told of it.
+    song: account::Song,
     at: SystemTime,
     /// Whether it was last reported as playing or as paused.
     playing: Option<bool>,
@@ -155,6 +160,9 @@ impl Judge {
 pub(crate) struct Reports {
     judge: Judge,
     backlog: Backlog,
+    teller: Teller,
+    /// Whether the Sonora account was last told that a song plays.
+    told: bool,
     heard: Option<Heard>,
     /// The services that were linked since the start.
     lines: HashMap<&'static str, Line>,
@@ -167,8 +175,11 @@ impl Reports {
         scrobblers: Arc<dyn Scrobblers>,
         backlog: Backlog,
         listener: Arc<dyn Listener>,
+        teller: Teller,
     ) -> Self {
         Self {
+            teller,
+            told: false,
             judge: Judge {
                 scrobblers,
                 listener,
@@ -182,7 +193,12 @@ impl Reports {
 
     /// Reports that start over without a play under way. What waits to be sent stays.
     pub fn anew(self) -> Self {
-        let mut fresh = Self::new(self.judge.scrobblers, self.backlog, self.judge.listener);
+        let mut fresh = Self::new(
+            self.judge.scrobblers,
+            self.backlog,
+            self.judge.listener,
+            self.teller,
+        );
         attempt(|| fresh.changed());
         fresh
     }
@@ -206,6 +222,7 @@ impl Reports {
             id: id.to_owned(),
             api: signed.api.clone(),
             play: listen(track, at, source(track, signed)),
+            song: account::song(slug, track),
             at,
             playing: None,
             told: Instant::now(),
@@ -243,6 +260,12 @@ impl Reports {
         if playing {
             self.count(listened);
         }
+    }
+
+    /// Whether `listened` is enough of the play under way for a listen.
+    pub fn earned(&self, listened: Duration) -> bool {
+        let play = self.heard.as_ref().and_then(|heard| heard.play.as_ref());
+        play.is_some_and(|play| play.earned(listened, self.judge.scrobblers.threshold()))
     }
 
     /// Hands the listen to whoever has not had it, once enough of the song was heard.
@@ -287,14 +310,22 @@ impl Reports {
             self.report(Report::Stopped, position);
         }
         self.heard = None;
+        self.hide();
+    }
+
+    /// Takes back what the Sonora account and the services show.
+    fn hide(&mut self) {
         self.lines.values_mut().for_each(Line::hide);
+        if std::mem::take(&mut self.told) {
+            (self.teller)(account::Playing::default());
+        }
     }
 
     /// Drops the play under way without a word to its provider when it is of `slug`, which signed
     /// out.
     pub fn forget(&mut self, slug: &str) {
         if self.heard.take_if(|heard| heard.slug == slug).is_some() {
-            self.lines.values_mut().for_each(Line::hide);
+            self.hide();
         }
     }
 
@@ -339,6 +370,11 @@ impl Reports {
     /// Shows the play to the services at a position, or takes it back.
     fn show(&mut self, position: Option<Duration>) {
         let Some(heard) = &self.heard else { return };
+        self.told = position.is_some();
+        (self.teller)(account::Playing {
+            song: position.map(|_| heard.song.clone()),
+            position_ms: position.unwrap_or_default().as_millis() as u64,
+        });
         let telling = heard
             .play
             .as_ref()

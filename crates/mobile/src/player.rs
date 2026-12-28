@@ -592,6 +592,15 @@ pub(crate) fn start(
     }
 }
 
+/// A play as the history knows it.
+struct Made {
+    slug: String,
+    id: TrackId,
+    at: i64,
+    /// Whether the history has it as a listen already.
+    counted: bool,
+}
+
 struct Engine {
     slug: String,
     /// What started it. A new sign-in to the same account brings another one, and the engine of
@@ -683,6 +692,8 @@ struct Deck {
     /// The account and song the history already holds as playing, so neither a pause nor a repeat
     /// counts as another play.
     noted: Option<(String, TrackId)>,
+    /// The play the history was told of last, until it is over.
+    made: Option<Made>,
     listener: Arc<dyn Listener>,
     shown: Arc<Mutex<Shown>>,
     commands: UnboundedSender<Command>,
@@ -820,6 +831,7 @@ impl Deck {
             hung: None,
             written: None,
             noted: None,
+            made: None,
             listener,
             shown,
             commands,
@@ -963,6 +975,7 @@ impl Deck {
         let jumped = playing.is_some() && std::mem::take(&mut self.jumped);
         self.reports
             .follow(playing, jumped, self.now(), self.streams.listened());
+        self.count_play();
         self.pass_sections();
         self.wind_down();
         self.line_up();
@@ -1358,6 +1371,7 @@ impl Deck {
         self.taken = None;
         self.unsift(slug);
         self.noted.take_if(|(owner, _)| owner == slug);
+        self.made.take_if(|made| made.slug == slug);
         self.denied.take_if(|denied| denied == slug);
         if ![self.slug.as_deref(), self.playing_slug().as_deref()].contains(&Some(slug)) {
             return self.drop_guests(slug);
@@ -1970,9 +1984,14 @@ impl Deck {
         }
         self.noted = playing;
         if let (Some(slug), Some(track)) = (self.playing_slug(), self.order.current()) {
-            if let Some(scope) = self.accounts.scope(&slug) {
-                self.history.note(&scope, track.clone());
-            }
+            self.made = self.accounts.scope(&slug).and_then(|scope| {
+                Some(Made {
+                    slug: slug.clone(),
+                    id: track.id.clone()?,
+                    at: self.history.note(&scope, track.clone()),
+                    counted: false,
+                })
+            });
             // The phone's own player tells Apple itself, and a second word would count the play twice.
             // So does the app of a device that plays.
             let told = slug == apple::SLUG && systemplayer::plays()
@@ -1982,6 +2001,19 @@ impl Deck {
             {
                 reports::started(signed, id.to_owned(), self.order.origin());
             }
+        }
+    }
+
+    /// Has the history count the play under way as a listen, once enough of it was heard.
+    fn count_play(&mut self) {
+        let listened = self.streams.listened();
+        let Some(made) = self.made.as_mut().filter(|made| !made.counted) else {
+            return;
+        };
+        if self.reports.earned(listened) {
+            made.counted = true;
+            self.history
+                .heard(&made.slug, &made.id, made.at, listened, true);
         }
     }
 
@@ -2002,6 +2034,12 @@ impl Deck {
 
     /// Tells the provider how the play under way went, now that playback leaves it.
     fn stream_ends(&mut self, left: Cause) {
+        self.count_play();
+        if let Some(made) = self.made.take() {
+            let listened = self.streams.listened();
+            self.history
+                .heard(&made.slug, &made.id, made.at, listened, made.counted);
+        }
         self.reports.end(self.now());
         let Some((slug, stream)) = self.streams.end(left, self.now(), self.duration) else {
             return;

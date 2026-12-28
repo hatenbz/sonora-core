@@ -13,9 +13,9 @@ use music::cover::signed::blank;
 use music::{Track, TrackId, credentials, tls};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
-use wire::{Artist, AskCode, Enter, Entered, Song, Synced};
+use wire::{Artist, AskCode, Enter, Entered, Synced};
 
-pub use wire::Playing;
+pub use wire::{Playing, Song};
 
 /// The official server.
 pub const OFFICIAL: &str = "https://fm.sono.rs";
@@ -53,6 +53,8 @@ pub enum Refusal {
     WrongCode,
     /// The device was signed out from elsewhere.
     SignedOut,
+    /// Too much was asked in a short time.
+    Busy,
 }
 
 impl Refusal {
@@ -69,6 +71,7 @@ impl fmt::Display for Refusal {
             Self::Closed => "the server takes no new accounts",
             Self::WrongCode => "the code is wrong or ran out",
             Self::SignedOut => "the device was signed out",
+            Self::Busy => "the server was asked too often",
         })
     }
 }
@@ -110,15 +113,18 @@ pub async fn ask(server: &str, email: &str) -> Result<()> {
     Ok(())
 }
 
-/// Signs this device in with the mailed code.
+/// Signs this device in with the mailed code, under the name of the computer.
 pub async fn enter(server: &str, email: &str, code: &str) -> Result<Member> {
+    let device = gethostname::gethostname();
+    enter_as(server, email, code, &device.to_string_lossy()).await
+}
+
+/// [`enter`] for a device that says itself what it is called, as a phone does.
+pub async fn enter_as(server: &str, email: &str, code: &str, device: &str) -> Result<Member> {
     let entered = Enter {
         email: email.to_owned(),
         code: code.to_owned(),
-        device: Some(format!(
-            "Sonora on {}",
-            gethostname::gethostname().to_string_lossy()
-        )),
+        device: Some(format!("Sonora on {device}")),
     };
     let request = http()
         .post(format!("{server}/api/session/code"))
@@ -271,6 +277,7 @@ async fn send(
     }
     match refusal(status) {
         Some(refusal) => Err(refusal.into()),
+        None if status == StatusCode::TOO_MANY_REQUESTS => Err(Refusal::Busy.into()),
         None => bail!("the server answered {status}"),
     }
 }

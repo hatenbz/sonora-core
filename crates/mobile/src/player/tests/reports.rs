@@ -263,3 +263,22 @@ async fn unlinking_a_service_drops_what_waits_for_it() {
         ("stopped".into(), 0)
     );
 }
+
+#[tokio::test]
+async fn the_history_learns_how_long_each_play_was_heard() {
+    let mut rig = Rig::new();
+    let history = rig.deck.history.clone();
+    history.ask(|store| store.join()).await.unwrap();
+    rig.plays_known(&["a", "b", "c"], None).heard_for(150);
+    rig.ends().sounds().heard_for(5).send(Command::Next);
+    let told = history.ask(|store| store.outgoing()).await;
+    let told = told.unwrap().unwrap().asked.history.plays;
+    let plays: Vec<_> = told
+        .iter()
+        .map(|play| {
+            let heard = play.heard_ms.map(|heard| heard / 1_000);
+            (play.song.name.as_str(), heard, play.counted)
+        })
+        .collect();
+    assert_eq!(plays, [("a", Some(150), true), ("b", Some(5), false)]);
+}

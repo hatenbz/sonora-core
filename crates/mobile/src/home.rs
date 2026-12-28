@@ -21,6 +21,7 @@ use crate::borrowed;
 use crate::catalogue::heard;
 use crate::covers::Covers;
 use crate::guard::caught;
+use crate::history::Log;
 use crate::library::{Covered, Libraries, now};
 use crate::models::HomeFeed;
 use crate::player::ai;
@@ -214,12 +215,20 @@ impl Parts {
 
 /// The shelf of what the phone logged as played lately.
 async fn logged(accounts: &Accounts, slug: &str) -> Option<GenreSection> {
-    let plays = accounts.history.get()?.logged(&accounts.scope(slug)?).await;
-    played_shelf(
-        &plays
-            .inspect_err(|error| log::warn!("home: no plays to show: {error:#}"))
-            .ok()?,
-    )
+    let log = accounts.history.get()?.logged(&accounts.scope(slug)?).await;
+    let log = log
+        .inspect_err(|error| log::warn!("home: no plays to show: {error:#}"))
+        .ok()?;
+    played_shelf(&own(slug, log))
+}
+
+/// The plays of the log that the account `slug` can play itself.
+fn own(slug: &str, log: Log) -> Vec<music::Track> {
+    let plays = log.plays.into_iter();
+    plays
+        .filter(|play| play.provider == slug)
+        .map(|play| play.track)
+        .collect()
 }
 
 /// The home pages of every account: what is stored of them and the reads under way.
@@ -443,7 +452,7 @@ impl Read {
             return;
         };
         match history.opened(&scope, heard(&self.signed).await).await {
-            Ok(log) => self.change(|parts| parts.played = played_shelf(&log.plays)),
+            Ok(log) => self.change(|parts| parts.played = played_shelf(&own(&self.slug, log))),
             Err(error) => log::warn!("home: no plays to show: {error:#}"),
         }
     }

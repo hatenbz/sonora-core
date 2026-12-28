@@ -476,6 +476,7 @@ impl Rig {
                 scrobblers.clone(),
                 Backlog::open(folder.0.join("scrobbles.json")),
                 told.clone(),
+                Arc::new(|_| {}),
             ),
             Outward {
                 listener: told.clone(),

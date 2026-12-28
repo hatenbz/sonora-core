@@ -312,6 +312,8 @@ pub struct PlayLog {
     pub plays: Vec<Played>,
     /// Whether the provider holds older plays than these.
     pub more: bool,
+    /// Whether these are the plays of every device and account, as a Sonora account keeps them.
+    pub everywhere: bool,
 }
 
 /// Copies desktop models for one account, stamping its slug on everything. Every track it

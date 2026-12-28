@@ -1,16 +1,18 @@
 //! What the app reads from a signed-in account and the few things it changes there.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use archive::history::{ELSEWHERE, Logged};
 use music::{ArtistCatalogue, Plays, editions};
 
 use crate::history::Log;
 use crate::home::HomeSink;
 use crate::models::{
     AlbumDetail, AlbumMore, ArtistCard, ArtistDetail, ArtistMore, KeptAlbum, KeptArtist, PlayLog,
-    Played, PlaylistDetail,
+    Played, PlaylistDetail, Track,
 };
 use crate::session::{Accounts, Signed};
 use crate::{CoreError, Sonora};
@@ -119,19 +121,31 @@ pub(crate) async fn heard(signed: &Signed) -> Plays {
         .unwrap_or_default()
 }
 
+/// The log as the page of the account `slug` shows it. Only one account is in use at a time, so a
+/// play of any other cannot be played from there.
 fn play_log(accounts: &Accounts, slug: &str, log: &Log) -> PlayLog {
-    let copier = accounts.copier(slug);
+    let mut copiers = HashMap::new();
     let plays = log
         .plays
         .iter()
-        .map(|track| Played {
-            track: copier.track(track),
-            at: track.added_at,
+        .map(|Logged { provider, track }| {
+            let copier = copiers
+                .entry(provider.as_str())
+                .or_insert_with(|| accounts.copier(provider));
+            let copy = copier.track(track);
+            Played {
+                track: Track {
+                    playable: copy.playable && provider == slug,
+                    ..copy
+                },
+                at: track.added_at,
+            }
         })
         .collect();
     PlayLog {
         plays,
         more: log.more,
+        everywhere: log.everywhere,
     }
 }
 
@@ -370,8 +384,8 @@ impl Sonora {
         let (accounts, history) = (self.accounts.clone(), self.history.clone());
         let scope = self.played_as(&provider)?;
         self.run(async move {
-            let plays = history.logged(&scope).await?;
-            Ok(play_log(&accounts, &provider, &Log { plays, more: false }))
+            let log = history.logged(&scope).await?;
+            Ok(play_log(&accounts, &provider, &log))
         })
         .await
     }
@@ -409,19 +423,23 @@ impl Sonora {
         .await
     }
 
-    /// Removes one play, which only a play with a time can be.
+    /// Removes one play, which only a play with a time can be. It may be one of an account that is not
+    /// on this phone, which the history of a Sonora account shows as well.
     pub async fn remove_play(
         &self,
         provider: String,
         track_id: String,
         at: i64,
     ) -> Result<(), CoreError> {
-        let (history, scope) = (self.history.clone(), self.played_as(&provider)?);
-        self.run(async move { history.remove_play(&scope, &track_id, at).await })
+        let scope = self.accounts.scope(&provider);
+        let scope = scope.unwrap_or_else(|| ELSEWHERE.to_owned());
+        let history = self.history.clone();
+        self.run(async move { history.remove_play(&scope, &provider, &track_id, at).await })
             .await
     }
 
-    /// Removes every play of the account from this device.
+    /// Removes every play of the account from this device. With a Sonora account it removes everything
+    /// the listener played, on every device and account.
     pub async fn clear_history(&self, provider: String) -> Result<(), CoreError> {
         let (history, scope) = (self.history.clone(), self.played_as(&provider)?);
         self.run(async move { history.clear(&scope).await }).await

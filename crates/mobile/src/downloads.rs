@@ -1904,6 +1904,7 @@ impl Sonora {
         log::info!("network: reachable {reachable}, metered {metered}");
         if self.network.tell(Link { reachable, metered }) {
             self.accounts.check();
+            self.following.sync_now();
         }
         self.meter(metered);
         if reachable {

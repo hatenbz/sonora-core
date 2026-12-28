@@ -2179,6 +2179,7 @@ dependencies = [
 name = "mobile"
 version = "0.55.1"
 dependencies = [
+ "account",
  "anyhow",
  "apple",
  "archive",

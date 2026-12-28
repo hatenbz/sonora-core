@@ -31,6 +31,24 @@ const LOCAL: &str = "local";
 /// One `plays` row as stored, column by column, so a removed play goes back exactly as it was.
 pub type Row = Vec<Value>;
 
+/// A play with the provider it was made on.
+pub struct Logged {
+    pub provider: String,
+    /// `added_at` is the second it was played at.
+    pub track: Track,
+}
+
+/// Which plays an edit means: those of a song, in one second of the list or whenever they were.
+struct Meant<'a> {
+    /// The provider of the song, where the list names it.
+    provider: Option<&'a str>,
+    track_id: Option<String>,
+    /// The name and artists of a song that has no id here.
+    names: (&'a str, &'a str),
+    /// The second, or nothing for all of them.
+    at: Option<i64>,
+}
+
 /// The play log in `state.sqlite`. Every call blocks on it.
 #[derive(Clone)]
 pub struct Store {
@@ -268,13 +286,46 @@ impl Store {
     /// bring them back. Following an account it deletes them wherever they were made, and finds one
     /// of another provider, which the list shows without an id, by its names.
     fn take(&self, scope: &str, track: &Track) -> Result<Vec<Row>> {
+        if track.added_at.is_none() {
+            return Ok(Vec::new());
+        }
+        self.drop_plays(
+            scope,
+            Meant {
+                provider: None,
+                track_id: track.id.as_ref().map(TrackId::to_string),
+                names: (&track.name, &track.artists),
+                at: track.added_at,
+            },
+        )
+    }
+
+    /// Deletes the plays of a song of `provider` made in the second `at`, or all of them without one,
+    /// by the rules an [`Edit::Remove`] follows.
+    pub fn remove(
+        &self,
+        scope: &str,
+        provider: &str,
+        track_id: &str,
+        at: Option<i64>,
+    ) -> Result<Vec<Row>> {
+        self.drop_plays(
+            scope,
+            Meant {
+                provider: Some(provider),
+                track_id: Some(track_id.to_owned()),
+                names: ("", ""),
+                at,
+            },
+        )
+    }
+
+    fn drop_plays(&self, scope: &str, meant: Meant) -> Result<Vec<Row>> {
         const MEANT: &str =
             "(scope = ?1 OR ?2) AND (track_id = ?3 OR (?3 IS NULL AND name = ?4 AND artists = ?5))
-             AND played_at >= ?6 AND played_at < ?7";
-        let Some(played_at) = track.added_at else {
-            return Ok(Vec::new());
-        };
-        let played_at = played_at.saturating_mul(1_000);
+             AND played_at >= ?6 AND played_at < ?7 AND (?8 IS NULL OR provider = ?8)";
+        let from = meant.at.map_or(i64::MIN, |at| at.saturating_mul(1_000));
+        let until = meant.at.map_or(i64::MAX, |_| from.saturating_add(1_000));
         let mut connection = self.open()?;
         let transaction = connection
             .transaction()
@@ -283,11 +334,12 @@ impl Store {
         let window = params![
             scope,
             anywhere,
-            track.id.as_ref().map(TrackId::to_string),
-            track.name,
-            track.artists,
-            played_at,
-            played_at.saturating_add(1_000)
+            meant.track_id,
+            meant.names.0,
+            meant.names.1,
+            from,
+            until,
+            meant.provider
         ];
         let rows = {
             let mut query = transaction
@@ -388,6 +440,28 @@ impl Store {
     /// log that follows an account answers with the plays of every scope. Only `provider`, the one
     /// signed in, can play its own, so a play of any other comes without an id and as unplayable.
     pub fn load(&self, scope: &str, provider: Option<&str>) -> Result<Vec<Track>> {
+        let everywhere = self.follows()?;
+        let foreign = |logged: &Logged| {
+            let local = logged.track.id.as_ref().is_some_and(TrackId::is_local);
+            everywhere && !local && Some(logged.provider.as_str()) != provider
+        };
+        let plays = self.plays(scope)?.into_iter();
+        Ok(plays
+            .map(|logged| match foreign(&logged) {
+                true => Track {
+                    id: None,
+                    playable: false,
+                    artist_refs: nameless(&logged.track.artist_refs),
+                    album_id: None,
+                    ..logged.track
+                },
+                false => logged.track,
+            })
+            .collect())
+    }
+
+    /// The plays [`Self::load`] answers with, each as its own provider knows it.
+    pub fn plays(&self, scope: &str) -> Result<Vec<Logged>> {
         let connection = self.open()?;
         let everywhere = following(&connection)?;
         let mut query = connection
@@ -396,7 +470,7 @@ impl Store {
                         album_id, cover, duration_ms, explicit, provider
                  FROM plays
                  WHERE ?2 OR scope = ?1
-                 ORDER BY played_at DESC
+                 ORDER BY played_at DESC, rowid DESC
                  LIMIT ?3",
             )
             .context("cannot prepare listening history read")?;
@@ -407,35 +481,78 @@ impl Store {
                 let played_at: i64 = row.get(1)?;
                 let duration: i64 = row.get(9)?;
                 let cover: Option<String> = row.get(8)?;
-                let owner: String = row.get(11)?;
-                let id = TrackId::from(row.get::<_, String>(0)?);
-                let ours = !everywhere || id.is_local() || Some(owner.as_str()) == provider;
-                Ok(Track {
-                    id: ours.then_some(id),
+                let provider: String = row.get(11)?;
+                let track = Track {
+                    id: Some(TrackId::from(row.get::<_, String>(0)?)),
                     name: row.get(2)?,
-                    playable: ours && row.get(3)?,
+                    playable: row.get(3)?,
                     artists: row.get(4)?,
-                    artist_refs: match ours {
-                        true => artist_refs,
-                        false => nameless(&artist_refs),
-                    },
+                    artist_refs,
                     album: row.get(6)?,
-                    album_id: row
-                        .get::<_, Option<String>>(7)?
-                        .filter(|_| ours)
-                        .map(|id| ItemId::read(&id)),
+                    album_id: row.get::<_, Option<String>>(7)?.map(|id| ItemId::read(&id)),
                     cover: cover
-                        .and_then(|cover| self.covers.signed(&owner, &cover))
+                        .and_then(|cover| self.covers.signed(&provider, &cover))
                         .map(Arc::from),
                     duration: Duration::from_millis(duration.max(0) as u64),
                     added_at: Some(played_at / 1_000),
                     explicit: row.get(10)?,
                     ..Default::default()
-                })
+                };
+                Ok(Logged { provider, track })
             })
             .context("cannot read listening history")?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .context("cannot decode listening history")
+    }
+
+    /// How often a song of `provider` was played and in which second last, on every device for a log
+    /// that follows an account.
+    pub fn plays_of(
+        &self,
+        scope: &str,
+        provider: &str,
+        track_id: &str,
+    ) -> Result<(u32, Option<i64>)> {
+        let connection = self.open()?;
+        let everywhere = following(&connection)?;
+        connection
+            .query_row(
+                "SELECT COUNT(*), MAX(played_at) / 1000 FROM plays
+                 WHERE (scope = ?1 OR ?2) AND provider = ?3 AND track_id = ?4",
+                params![scope, everywhere, provider, track_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .context("cannot count the plays of a song")
+    }
+
+    /// Hands everything kept under the scope `from` to `to`, as when an account turns out to have a
+    /// profile of its own.
+    pub fn claim(&self, from: &str, to: &str) -> Result<()> {
+        let mut connection = self.open()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("cannot start handing plays over")?;
+        let mut moved = 0;
+        for table in ["plays", "forgotten_plays", "play_horizons"] {
+            moved += transaction
+                .execute(
+                    &format!("UPDATE OR IGNORE {table} SET scope = ?2 WHERE scope = ?1"),
+                    params![from, to],
+                )
+                .context("cannot hand plays over")?;
+            // what stays behind is there under the new scope already
+            transaction
+                .execute(
+                    &format!("DELETE FROM {table} WHERE scope = ?"),
+                    params![from],
+                )
+                .context("cannot drop plays that were handed over")?;
+        }
+        transaction.commit().context("cannot hand plays over")?;
+        match moved {
+            0 => Ok(()),
+            _ => self.prune(to),
+        }
     }
 }
 

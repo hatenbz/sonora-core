@@ -48,6 +48,7 @@ mod session;
 mod settings;
 mod shelved;
 mod song;
+mod sonora_account;
 mod spectrum;
 mod streams;
 mod systemplayer;
@@ -110,6 +111,7 @@ pub use song::{
     SongCounts, SongDate, SongDetail, SongFan, SongFeatures, SongListening, SongNotes, SongPeople,
     SongPlace,
 };
+pub use sonora_account::{HistorySync, SonoraAccount, SonoraAccountWatcher, SonoraEntry};
 pub use systemplayer::{
     SystemPlayer, SystemPlayerReport, SystemPlayerStanding, SystemPlayerState, SystemPlayerTrouble,
     SystemSong,
@@ -225,6 +227,7 @@ pub struct Sonora {
     downloads: Arc<downloads::Downloads>,
     pages: Arc<pages::Pages>,
     scrobbling: Arc<scrobbling::Scrobbling>,
+    following: Arc<sonora_account::Following>,
     /// The search under way and the account it asks, which the next one stops.
     searching: Mutex<Option<(String, AbortHandle)>>,
     player: player::Handle,
@@ -355,6 +358,15 @@ impl Sonora {
             caches,
             &offline,
         );
+        let following = Arc::new(sonora_account::Following::open(history.clone()));
+        let (syncing, telling) = (following.clone(), following.clone());
+        runtime.spawn(async move {
+            guard::lasting("the history sync", || syncing.keep_up()).await;
+        });
+        runtime.spawn(async move {
+            guard::lasting("the word of what plays", || telling.pass_on()).await;
+        });
+        let teller = following.clone();
         let player = player::start(
             runtime.handle(),
             accounts.clone(),
@@ -368,6 +380,7 @@ impl Sonora {
                 }),
                 reports::Backlog::open(data.join("scrobbles.json")),
                 listener.clone(),
+                Arc::new(move |playing| teller.plays(playing)),
             ),
             listener,
         );
@@ -385,6 +398,7 @@ impl Sonora {
             lyricist,
             downloads,
             scrobbling,
+            following,
             searching: Mutex::default(),
             player,
             changes: Arc::default(),
