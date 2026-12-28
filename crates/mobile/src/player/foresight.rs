@@ -60,12 +60,12 @@ pub(super) fn restarts(at: Duration, opening: Duration, has_previous: bool) -> b
 }
 
 impl Playback {
-    fn wants_play(&self) -> bool {
+    pub(super) fn wants_play(&self) -> bool {
         matches!(self.status, Status::Playing | Status::Loading)
     }
 
     /// Counts the position on while it plays.
-    fn count(&mut self, elapsed: Duration) {
+    pub(super) fn count(&mut self, elapsed: Duration) {
         if self.status == Status::Playing {
             self.position_ms =
                 (self.position_ms + millis(elapsed.min(LONGEST_COUNT))).min(self.duration_ms);
@@ -114,6 +114,14 @@ impl Handle {
     /// it comes back in what the player tells from then on. What only the player can know, such as
     /// where a queue starts over, stays as it was until then.
     pub fn tap(&self, command: Command) -> Playback {
+        if self.stage.away().is_some() {
+            self.taps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !self.stage.takes(&command) {
+                // it is about the phone, which nothing on the stage tells of
+                self.send_own(command);
+            }
+            return self.playback();
+        }
         let mut shown = self.shown();
         let ahead = shown.foreseen.take();
         let ahead = ahead.filter(|ahead| {
@@ -165,7 +173,7 @@ impl Handle {
             since: Instant::now(),
         });
         // Sent with the lock held, so that the player gets the taps in the order of their numbers.
-        self.send(Command::Tapped(playback.tap, Box::new(command)));
+        self.send_own(Command::Tapped(playback.tap, Box::new(command)));
         playback
     }
 

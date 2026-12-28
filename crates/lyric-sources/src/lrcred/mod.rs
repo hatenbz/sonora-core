@@ -11,6 +11,9 @@ use music::{Isrc, LyricsHit, LyricsProvider, LyricsQuery};
 const SOURCE: &str = lyrics::LRC_RED;
 const SEARCH: &str = "https://lrc.red/api/v1";
 const TRUST: u32 = 180;
+/// The origin lrc.red names on the sheets it copied from Kugou. Kugou is a source of its own that
+/// starts switched off, and some of its sheets belong to another song.
+const KUGOU: &str = "kugou";
 
 /// The lrc.red catalogue of Apple Music lyrics. Its terms ask every client to name itself with a
 /// link and a contact email in the User-Agent.
@@ -36,20 +39,6 @@ impl LrcRed {
             lyrics::same_recording(query, isrc.as_ref(), found.duration())
         });
         Ok(found)
-    }
-
-    /// Looks the song up by its names, on its album first and on any album after that.
-    async fn named(&self, query: &LyricsQuery) -> Result<Vec<Match>> {
-        let album = query.album.as_deref().filter(|album| !album.is_empty());
-        let found = self.find(query, album).await?;
-        if !found.is_empty() || album.is_none() {
-            return Ok(found);
-        }
-        log::debug!(
-            "lyrics: apple catalogue found no album match for {}, retrying without the album",
-            query.title
-        );
-        self.find(query, None).await
     }
 
     /// Searches the catalogue by title, artist and length, narrowed to `album` when given, and
@@ -167,6 +156,13 @@ impl Match {
         }
     }
 
+    /// Whether this is one of the sheets at `urls`.
+    fn among(&self, urls: &[String]) -> bool {
+        self.lyrics_url
+            .as_ref()
+            .is_some_and(|url| urls.contains(url))
+    }
+
     fn duration(&self) -> Option<Duration> {
         (self.duration > 0).then(|| Duration::from_secs(self.duration))
     }
@@ -179,51 +175,70 @@ impl LyricsProvider for LrcRed {
     }
 
     async fn search(&self, query: &LyricsQuery) -> Result<Vec<LyricsHit>> {
-        let (mut found, failed) = match self.recording(query).await {
+        let (mut found, mut failed) = match self.recording(query).await {
             Ok(found) => (found, None),
             Err(error) => (Vec::new(), Some(error)),
         };
-        // Over half the catalogue has no timing, so an untimed sheet of the recording only stands
-        // when the names find no timed one.
-        if found.iter().all(|found| found.timing() == Timing::Untimed) {
-            match self.named(query).await {
-                Ok(named) => found.extend(named),
-                Err(error) if found.is_empty() => return Err(error),
-                Err(error) => log::debug!("lyrics: cannot look the song up by name: {error:#}"),
+        // The names are looked up on the song's album first and on any album after that.
+        let album = query.album.as_deref().filter(|album| !album.is_empty());
+        let mut scopes = album.map(Some).into_iter().chain([None]);
+        let mut copied: Vec<String> = Vec::new();
+        loop {
+            // Over half the catalogue has no timing, so an untimed sheet of the recording only
+            // stands when the names find no timed one.
+            if found.iter().all(|found| found.timing() == Timing::Untimed) {
+                for album in scopes.by_ref() {
+                    match self.find(query, album).await {
+                        Ok(mut named) => {
+                            named.retain(|named| !named.among(&copied));
+                            if !named.is_empty() {
+                                found.extend(named);
+                                break;
+                            }
+                        }
+                        Err(error) if found.is_empty() => return Err(error),
+                        Err(error) => {
+                            log::debug!("lyrics: cannot look the song up by name: {error:#}");
+                            failed = Some(error);
+                            break;
+                        }
+                    }
+                }
             }
-        }
-        // An empty answer is remembered, so a lookup that broke off must not pass for one.
-        if found.is_empty()
-            && let Some(error) = failed
-        {
-            return Err(error);
-        }
-        found.sort_by_key(Match::timing);
-        let Some((best, url)) = found
-            .iter()
-            .find_map(|found| Some((found, found.lyrics_url.as_deref()?)))
-        else {
-            return Ok(Vec::new());
-        };
+            found.sort_by_key(Match::timing);
+            let Some((best, url)) = found
+                .iter()
+                .find_map(|found| Some((found, found.lyrics_url.as_deref()?)))
+            else {
+                // An empty answer is remembered, so a lookup that broke off must not pass for one.
+                return failed.map_or(Ok(Vec::new()), Err);
+            };
 
-        let sheet = ttml::parse(&self.sheet(url).await?)?;
-        if sheet.lyrics.is_empty() {
-            return Ok(Vec::new());
-        }
+            let sheet = ttml::parse(&self.sheet(url).await?)?;
+            if sheet.origin.as_deref() == Some(KUGOU) {
+                log::debug!("lyrics: lrc.red copied {url} from kugou, skipping it");
+                copied.push(url.to_owned());
+                found.retain(|found| !found.among(&copied));
+                continue;
+            }
+            if sheet.lyrics.is_empty() {
+                return Ok(Vec::new());
+            }
 
-        Ok(vec![LyricsHit {
-            source: SOURCE,
-            trust: TRUST,
-            lyrics: sheet.lyrics,
-            instrumental: false,
-            title: best.track_name.clone(),
-            artist: best.artist_name.clone(),
-            album: best.album_name.clone().filter(|album| !album.is_empty()),
-            duration: best.duration(),
-            isrc: best.isrc.as_deref().and_then(Isrc::read),
-            writers: sheet.writers,
-            attribution: None,
-        }])
+            return Ok(vec![LyricsHit {
+                source: SOURCE,
+                trust: TRUST,
+                lyrics: sheet.lyrics,
+                instrumental: false,
+                title: best.track_name.clone(),
+                artist: best.artist_name.clone(),
+                album: best.album_name.clone().filter(|album| !album.is_empty()),
+                duration: best.duration(),
+                isrc: best.isrc.as_deref().and_then(Isrc::read),
+                writers: sheet.writers,
+                attribution: None,
+            }]);
+        }
     }
 }
 

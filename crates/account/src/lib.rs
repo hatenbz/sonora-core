@@ -17,13 +17,14 @@ use music::cover::signed::blank;
 use music::{ArtistRef, ItemId, Track, TrackId, credentials, tls};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
-use wire::{Artist, AskCode, Enter, Entered, Synced};
+use wire::{AskCode, Enter, Entered, Synced};
 
 pub use friends::{befriend, dismiss, friends, invite, named, unfriend};
-pub use live::{News, follow, take};
+pub use live::{News, follow, order, take};
 pub use now::{GAP, Now, Told, pass_on};
 pub use wire::{
-    Asked, Elsewhere, Friend, Friends, Heard, Invited, MOST_NEXT, Person, Playing, Song,
+    Artist, Asked, Device, Elsewhere, Friend, Friends, Heard, Invited, MOST_NEXT, Order, Person,
+    Playing, Repeat, Song, Spot,
 };
 
 /// The official server.

@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result, bail};
 use reqwest::Method;
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
-use wire::Elsewhere;
+use wire::{Device, Elsewhere, Order, Ordered};
 
 use crate::{Member, PATIENCE, Refusal, signed};
 
@@ -38,16 +38,20 @@ pub enum News {
     Friends,
     /// A friend plays something else.
     Activity,
+    /// The other devices that are connected and take orders.
+    Devices(Vec<Device>),
+    /// Another device has this one do something.
+    Order(Box<Order>),
 }
 
-/// Tells the news of the account for as long as `member` is signed in, and comes back once the device
+/// Tells the news of the account for as long as `member` is signed in on this `kind` of device, and comes back once the device
 /// was signed out from elsewhere. A connection that breaks is opened anew, at once when `hurry` is
 /// notified. Without one the history is synced every minute.
-pub async fn follow(member: &Member, hurry: &Notify, mut tell: impl FnMut(News)) {
+pub async fn follow(member: &Member, kind: &str, hurry: &Notify, mut tell: impl FnMut(News)) {
     let mut wait = SOON;
     loop {
         let mut opened = false;
-        let ended = listen(member, |news| {
+        let ended = listen(member, kind, |news| {
             opened = true;
             tell(news);
         })
@@ -62,6 +66,7 @@ pub async fn follow(member: &Member, hurry: &Notify, mut tell: impl FnMut(News))
             false => {
                 // a short gap goes unnoticed, and a longer one leaves nothing to rely on
                 tell(News::Elsewhere(None));
+                tell(News::Devices(Vec::new()));
                 tell(News::History);
                 (wait * 2).min(EVERY)
             }
@@ -74,9 +79,9 @@ pub async fn follow(member: &Member, hurry: &Notify, mut tell: impl FnMut(News))
 }
 
 /// Opens one connection and tells its news until it ends.
-async fn listen(member: &Member, mut tell: impl FnMut(News)) -> Result<()> {
+async fn listen(member: &Member, kind: &str, mut tell: impl FnMut(News)) -> Result<()> {
     let asked = signed(member, Method::GET, "/api/live", |request| {
-        request.timeout(FOREVER)
+        request.query(&[("kind", kind)]).timeout(FOREVER)
     });
     let mut answer = timeout(PATIENCE, asked)
         .await
@@ -102,10 +107,29 @@ async fn listen(member: &Member, mut tell: impl FnMut(News)) -> Result<()> {
                         serde_json::from_str(&data).context("cannot read what plays elsewhere")?;
                     tell(News::Elsewhere(elsewhere));
                 }
+                "devices" => {
+                    let devices =
+                        serde_json::from_str(&data).context("cannot read the other devices")?;
+                    tell(News::Devices(devices));
+                }
+                "order" => match serde_json::from_str(&data) {
+                    Ok(order) => tell(News::Order(Box::new(order))),
+                    Err(error) => log::warn!("account: cannot read an order: {error}"),
+                },
                 _ => {}
             }
         }
     }
+}
+
+/// Has the device `to` do something. It fails when that device is not connected any more.
+pub async fn order(member: &Member, to: i64, order: Order) -> Result<()> {
+    let ordered = Ordered { to, order };
+    signed(member, Method::POST, "/api/playing/order", |request| {
+        request.json(&ordered)
+    })
+    .await?;
+    Ok(())
 }
 
 /// Has every other device of the listener pause, since this one goes on with their music.
