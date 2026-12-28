@@ -437,9 +437,9 @@ fn entry(outcome: Result<()>) -> SonoraEntry {
     match Refusal::of(&error) {
         Some(Refusal::BadAddress) => SonoraEntry::BadEmail,
         Some(Refusal::Closed) => SonoraEntry::Closed,
-        Some(Refusal::WrongCode) => SonoraEntry::WrongCode,
+        Some(Refusal::WrongCode | Refusal::Expired) => SonoraEntry::WrongCode,
         Some(Refusal::Busy) => SonoraEntry::Busy,
-        Some(Refusal::SignedOut) | None => SonoraEntry::Unreachable,
+        Some(Refusal::SignedOut | Refusal::NotAServer) | None => SonoraEntry::Unreachable,
     }
 }
 

@@ -1,7 +1,8 @@
-//! The listener's Sonora account: signing in to it with a mailed code, and keeping the history here
-//! and the one it holds the same. It is an account of its own and works whichever provider is signed
+//! The listener's Sonora account: signing in to it in the browser or with a mailed code, and keeping the
+//! history here and the one it holds the same. It is an account of its own and works whichever provider is signed
 //! in, or none. No UI toolkit underneath.
 
+mod browser;
 mod live;
 mod now;
 
@@ -13,11 +14,12 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use archive::history::Store;
 use music::cover::signed::blank;
-use music::{ArtistRef, ItemId, Track, TrackId, credentials, tls};
+use music::{ArtistRef, ItemId, Track, TrackId, credentials, picture, tls};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use wire::{Artist, AskCode, Enter, Entered, Synced};
 
+pub use browser::Browser;
 pub use live::{News, follow, take};
 pub use now::{GAP, Now, Told, pass_on};
 pub use wire::{Elsewhere, MOST_NEXT, Playing, Song};
@@ -38,12 +40,29 @@ pub struct Member {
     /// What the listener goes by there.
     pub name: String,
     pub email: String,
+    /// What the server calls the listener's picture. See [`Member::picture`].
+    #[serde(default)]
+    face: Option<String>,
+}
+
+/// What the account says about the listener, who may change it on the web at any time.
+#[derive(Deserialize)]
+struct Profile {
+    name: String,
+    email: String,
+    face: Option<String>,
 }
 
 impl Member {
     /// The address of the listener's page.
     pub fn page(&self) -> String {
         format!("{}/user/{}", self.server, self.name)
+    }
+
+    /// The address of the listener's picture, when they have one.
+    pub fn picture(&self) -> Option<String> {
+        let face = self.face.as_ref()?;
+        Some(format!("{}/api/faces/{face}", self.server))
     }
 }
 
@@ -56,6 +75,10 @@ pub enum Refusal {
     Closed,
     /// The code is wrong or ran out.
     WrongCode,
+    /// The sign-in was finished in the browser too late.
+    Expired,
+    /// Nothing at the address lets an app sign in through the browser, as on an older server.
+    NotAServer,
     /// The device was signed out from elsewhere.
     SignedOut,
     /// Too much was asked in a short time.
@@ -75,6 +98,8 @@ impl fmt::Display for Refusal {
             Self::BadAddress => "the server cannot send mail to this address",
             Self::Closed => "the server takes no new accounts",
             Self::WrongCode => "the code is wrong or ran out",
+            Self::Expired => "the sign-in ran out",
+            Self::NotAServer => "the server has no sign-in for apps",
             Self::SignedOut => "the device was signed out",
             Self::Busy => "the server was asked too often",
         })
@@ -118,12 +143,6 @@ pub async fn ask(server: &str, email: &str) -> Result<()> {
     Ok(())
 }
 
-/// Signs this device in with the mailed code, under the name of the computer.
-pub async fn enter(server: &str, email: &str, code: &str) -> Result<Member> {
-    let device = gethostname::gethostname();
-    enter_as(server, email, code, &device.to_string_lossy()).await
-}
-
 /// What stands before the name of a device in the list of the listener's devices.
 const APP: &str = "Sonora on ";
 
@@ -132,7 +151,7 @@ pub fn called(device: &str) -> &str {
     device.strip_prefix(APP).unwrap_or(device)
 }
 
-/// [`enter`] for a device that says itself what it is called, as a phone does.
+/// Signs this device in with the mailed code. `device` is what the listener calls it.
 pub async fn enter_as(server: &str, email: &str, code: &str, device: &str) -> Result<Member> {
     let entered = Enter {
         email: email.to_owned(),
@@ -156,6 +175,22 @@ pub async fn enter_as(server: &str, email: &str, code: &str, device: &str) -> Re
         token,
         name,
         email: email.trim().to_lowercase(),
+        face: None,
+    })
+}
+
+/// The sign-in with the name, address and picture the account has now.
+pub async fn refresh(member: &Member) -> Result<Member> {
+    let profile: Profile = signed(member, Method::GET, "/api/session", |request| request)
+        .await?
+        .json()
+        .await
+        .context("cannot read the account")?;
+    Ok(Member {
+        name: profile.name,
+        email: profile.email,
+        face: profile.face,
+        ..member.clone()
     })
 }
 
@@ -168,9 +203,11 @@ pub fn keep(member: &Member) -> Result<()> {
 /// The listener who signed in here before. It reads a file, so it blocks.
 pub fn restore() -> Option<Member> {
     let body = std::fs::read(file()).ok()?;
-    serde_json::from_slice(&body)
+    let member: Member = serde_json::from_slice(&body)
         .inspect_err(|error| log::warn!("account: cannot read the sign-in: {error}"))
-        .ok()
+        .ok()?;
+    picture::trust(&member.server);
+    Some(member)
 }
 
 /// Forgets the sign-in of this device.

@@ -9,11 +9,14 @@ dependencies = [
  "anyhow",
  "archive",
  "gethostname",
+ "getrandom 0.4.4",
  "log",
  "music",
+ "percent-encoding",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "wire",
 ]
@@ -194,6 +197,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "ytmusic",
 ]
 
 [[package]]
