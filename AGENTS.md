@@ -53,6 +53,7 @@ providers → engine → music, sound
 providers → lyrics
 lyric-sources → lyrics
 artwork, scrobble → music
+artwork → ytmusic
 spotify → soloist → music
 spotify → spotiffi
 local → storage

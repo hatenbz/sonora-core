@@ -4,6 +4,7 @@
 
 mod account;
 
+use std::collections::HashSet;
 use std::sync::{Arc, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -513,6 +514,41 @@ impl Store {
             .context("cannot decode listening history")
     }
 
+    /// The covers of the last `count` albums played, newest first and each once, whichever account
+    /// they were played on. A cover whose server's sign-in is gone is left out.
+    pub fn covers(&self, count: usize) -> Result<Vec<String>> {
+        let connection = self.open()?;
+        let mut query = connection
+            .prepare(
+                "SELECT provider, album, cover FROM plays
+                 WHERE cover IS NOT NULL AND cover != ''
+                 ORDER BY played_at DESC, rowid DESC",
+            )
+            .context("cannot prepare the covers of the history")?;
+        let mut rows = query.query([]).context("cannot read the covers")?;
+        let mut seen = HashSet::new();
+        let mut covers = Vec::with_capacity(count);
+        while covers.len() < count {
+            let Some(row) = rows.next().context("cannot read the covers")? else {
+                break;
+            };
+            let (provider, album, cover): (String, String, String) =
+                (row.get(0)?, row.get(1)?, row.get(2)?);
+            let key = match album.is_empty() {
+                true => cover.clone(),
+                false => album.to_lowercase(),
+            };
+            if seen.contains(&key) {
+                continue;
+            }
+            if let Some(cover) = self.covers.signed(&provider, &cover) {
+                seen.insert(key);
+                covers.push(cover);
+            }
+        }
+        Ok(covers)
+    }
+
     /// How often a song of `provider` was played and in which second last, on every device for a log
     /// that follows an account.
     pub fn plays_of(
@@ -767,6 +803,34 @@ mod tests {
         let store = Store::new(database, Arc::new(Covers::in_memory()));
         assert_eq!(stored(&store), blank(SIGNED));
         assert_eq!(shown(&store), None);
+    }
+
+    #[test]
+    fn covers_come_once_per_album_from_every_account() {
+        let folder = tempfile::tempdir().unwrap();
+        let database = Database::at(folder.path().join("state.sqlite"));
+        let store = Store::new(database, Arc::new(Covers::in_memory()));
+        let played = |id: &str, album: &str, cover: Option<&str>| Track {
+            id: Some(TrackId::Provider(id.into())),
+            album: album.into(),
+            cover: cover.map(Into::into),
+            ..Default::default()
+        };
+        let plays = [
+            ("tidal", played("a", "Syro", Some("https://a.example/1"))),
+            ("spotify", played("b", "Blonde", Some("https://b.example/2"))),
+            ("spotify", played("c", "syro", Some("https://b.example/3"))),
+            ("spotify", played("d", "Untitled", None)),
+            ("tidal", played("e", "Damn", Some("https://a.example/4"))),
+        ];
+        for (at, (provider, track)) in plays.iter().enumerate() {
+            let at = (at as i64 + 1) * 1_000_000;
+            store.save(provider, provider, track, at).unwrap();
+        }
+
+        let all = ["https://a.example/4", "https://b.example/3", "https://b.example/2"];
+        assert_eq!(store.covers(9).unwrap(), all);
+        assert_eq!(store.covers(2).unwrap(), all[..2]);
     }
 
     mod following_an_account {
