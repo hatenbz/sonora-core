@@ -2,18 +2,22 @@
 //! phone in with a mailed code, keeps the history here and the one the account holds the same and
 //! tells the account what plays. How the server is spoken to is the desktop's own crate.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
-use account::{Member, Playing, Refusal};
+use account::{Elsewhere, GAP, Member, News, Now, Refusal, Told};
 use anyhow::{Context as _, Result};
 use tokio::sync::{Notify, watch};
 
 use crate::history::History;
+use crate::models::Track;
+use crate::player::{Command, Playback};
 use crate::{CoreError, Sonora};
 
 /// How long a change waits for the ones that follow it, so a run of them goes out at once.
-const SETTLE: Duration = Duration::from_secs(2);
+const SETTLE: Duration = Duration::from_millis(300);
+/// How long a sync that failed waits for another try, unless something asks for one before.
+const AGAIN: Duration = Duration::from_secs(60);
 
 /// The Sonora account the phone is signed in to.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -33,6 +37,20 @@ pub enum HistorySync {
     Synced,
     /// The server could not be reached. The changes are kept and go out once it is.
     Waiting,
+}
+
+/// What another device of the listener plays or paused, for this phone to go on with.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct PlayingElsewhere {
+    pub track: Track,
+    /// What the listener knows the device by.
+    pub device: String,
+    /// How far into the song it is right now.
+    pub position_ms: u64,
+    /// Whether it plays. It is paused otherwise.
+    pub playing: bool,
+    /// Whether this phone is signed in to the service the song is from.
+    pub playable: bool,
 }
 
 /// How a step of the sign-in went.
@@ -59,6 +77,8 @@ pub trait SonoraAccountWatcher: Send + Sync {
     fn history_changed(&self);
     /// The phone was signed out from elsewhere.
     fn dismissed(&self);
+    /// Another device started, moved or stopped its song.
+    fn elsewhere(&self);
 }
 
 struct State {
@@ -72,8 +92,18 @@ pub(crate) struct Following {
     state: Mutex<State>,
     /// Asks for a sync at once.
     due: Notify,
-    /// What the account should show as playing. Only the newest news matters.
-    news: watch::Sender<Playing>,
+    /// Has a connection that broke opened again at once.
+    hurry: Notify,
+    /// What the account should show as playing and since when. Only the newest news matters.
+    news: watch::Sender<Told>,
+    /// Whether the app is in front, which is when the listener wants to see what other devices do.
+    front: watch::Sender<bool>,
+    /// Counts the sign-ins and sign-outs.
+    members: watch::Sender<u64>,
+    /// What another device plays and when it was told.
+    elsewhere: Mutex<Option<(Elsewhere, Instant)>>,
+    /// Pauses the player.
+    pause: OnceLock<Box<dyn Fn() + Send + Sync>>,
     watcher: Mutex<Option<Arc<dyn SonoraAccountWatcher>>>,
 }
 
@@ -100,7 +130,12 @@ impl Following {
                 sync: HistorySync::Syncing,
             }),
             due: Notify::new(),
-            news: watch::Sender::new(Playing::default()),
+            hurry: Notify::new(),
+            news: watch::Sender::new((Now::Over, Instant::now())),
+            front: watch::Sender::new(false),
+            members: watch::Sender::default(),
+            elsewhere: Mutex::default(),
+            pause: OnceLock::new(),
             watcher: Mutex::default(),
         };
         following.sync_now();
@@ -140,9 +175,128 @@ impl Following {
         }
     }
 
-    /// Asks the account at once for what other devices did, as when the network is back.
+    /// Asks the account at once for what other devices did.
     pub fn sync_now(&self) {
         self.due.notify_one();
+    }
+
+    /// Takes in that the phone has a network again.
+    pub fn reconnected(&self) {
+        self.hurry.notify_one();
+        self.sync_now();
+    }
+
+    /// Takes in whether the app is in front.
+    pub fn come_to_front(&self, front: bool) {
+        let before = self.front.send_replace(front);
+        if front && !before {
+            self.reconnected();
+        }
+    }
+
+    /// Has `pause` stop the music once another device goes on with it. Called once.
+    pub fn pauses_with(&self, pause: impl Fn() + Send + Sync + 'static) {
+        self.pause.set(Box::new(pause)).ok();
+    }
+
+    /// Keeps a connection to the account open while the app is in front or plays, over which it tells
+    /// what other devices do. Nobody would see it otherwise, and it would cost battery.
+    pub async fn listen(&self) {
+        let mut news = self.news.subscribe();
+        let mut front = self.front.subscribe();
+        let mut members = self.members.subscribe();
+        loop {
+            let wanted =
+                *front.borrow_and_update() || matches!(news.borrow_and_update().0, Now::Playing(_));
+            members.borrow_and_update();
+            let member = self.member().filter(|_| wanted);
+            let follow = async {
+                let Some(member) = &member else {
+                    return std::future::pending().await;
+                };
+                account::follow(member, &self.hurry, |news| self.hear(news)).await;
+                // the sync finds out by itself that the sign-in ended
+                self.sync_now();
+                std::future::pending::<()>().await
+            };
+            let still_playing = |news: &Told| matches!(news.0, Now::Playing(_));
+            let changed = async {
+                loop {
+                    let told = tokio::select! {
+                        told = members.changed() => return told.is_ok(),
+                        told = front.changed() => told,
+                        told = news.changed() => told,
+                    };
+                    if told.is_err() {
+                        return false;
+                    }
+                    let now =
+                        *front.borrow_and_update() || still_playing(&news.borrow_and_update());
+                    if now != wanted {
+                        // a song that follows the last one leaves the connection alone
+                        tokio::time::sleep(GAP).await;
+                        if (*front.borrow() || still_playing(&news.borrow())) != wanted {
+                            return true;
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                () = follow => {}
+                goes_on = changed => if !goes_on {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Takes in what the account tells.
+    fn hear(&self, news: News) {
+        match news {
+            News::Open => {
+                self.sync_now();
+                // the account may have forgotten what plays here
+                self.news
+                    .send_if_modified(|(now, _)| matches!(now, Now::Playing(_)));
+            }
+            News::History => self.sync_now(),
+            News::Elsewhere(found) => self.turn(found.map(|found| (*found, Instant::now()))),
+            News::Taken => {
+                if let Some(pause) = self.pause.get() {
+                    pause();
+                }
+            }
+        }
+    }
+
+    fn turn(&self, found: Option<(Elsewhere, Instant)>) {
+        let mut elsewhere = self
+            .elsewhere
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if elsewhere.is_none() && found.is_none() {
+            return;
+        }
+        *elsewhere = found;
+        drop(elsewhere);
+        self.tell_app(|watcher| watcher.elsewhere());
+    }
+
+    /// What another device plays, with how far into it that device is by now.
+    fn elsewhere(&self) -> Option<Elsewhere> {
+        let elsewhere = self
+            .elsewhere
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (found, told) = elsewhere.as_ref()?;
+        let mut found = found.clone();
+        if found.playing {
+            found.position_ms += told.elapsed().as_millis() as u64;
+        }
+        if found.song.duration_ms > 0 {
+            found.position_ms = found.position_ms.min(found.song.duration_ms);
+        }
+        Some(found)
     }
 
     /// Syncs whenever that is asked for and after every change made here.
@@ -152,9 +306,11 @@ impl Following {
             tokio::time::sleep(SETTLE).await;
         };
         loop {
+            let failed = self.state().sync == HistorySync::Waiting;
             tokio::select! {
                 () = self.due.notified() => {}
                 () = settled() => {}
+                () = tokio::time::sleep(AGAIN), if failed => {}
             }
             if let Some(member) = self.member() {
                 self.sync(member).await;
@@ -188,24 +344,13 @@ impl Following {
     }
 
     /// Says what plays, or that nothing does.
-    pub fn plays(&self, playing: Playing) {
-        if self.state().member.is_some() {
-            self.news.send_replace(playing);
-        }
+    pub fn plays(&self, now: Now) {
+        self.news.send_replace((now, Instant::now()));
     }
 
-    /// Passes on what plays. News that pile up behind a slow answer collapse into the newest.
+    /// Passes on what plays for as long as the core runs.
     pub async fn pass_on(&self) {
-        let mut news = self.news.subscribe();
-        while news.changed().await.is_ok() {
-            let playing = news.borrow_and_update().clone();
-            let Some(member) = self.member() else {
-                continue;
-            };
-            if let Err(error) = account::playing(&member, &playing).await {
-                log::warn!("account: cannot tell what plays: {error:#}");
-            }
-        }
+        account::pass_on(self.news.subscribe(), || self.member()).await;
     }
 
     /// Signs in with a mailed code. Everything the history here holds goes to the account.
@@ -220,6 +365,7 @@ impl Following {
             member: Some(Arc::new(member)),
             sync: HistorySync::Syncing,
         };
+        self.members.send_modify(|count| *count += 1);
         self.sync_now();
         self.tell_app(|watcher| {
             watcher.changed();
@@ -242,6 +388,8 @@ impl Following {
     /// Forgets the sign-in here and takes the plays of other devices out of the history.
     async fn part(&self) -> Option<Arc<Member>> {
         let member = self.state().member.take()?;
+        self.members.send_modify(|count| *count += 1);
+        self.turn(None);
         account::forget();
         if let Err(error) = self.history.ask(|store| store.leave()).await {
             log::warn!("account: cannot leave the account: {error:#}");
@@ -348,10 +496,53 @@ impl Sonora {
         .await
     }
 
-    /// Asks the Sonora account for what other devices played. The app calls it when it comes to the
-    /// front and every minute it stays there. Changes made here go out by themselves.
-    pub fn sync_history(&self) {
-        self.following.sync_now();
+    /// Says whether the app is in front. While it is, and while it plays, the Sonora account tells at
+    /// once what other devices do. Changes made here always go out by themselves.
+    pub fn follow_sonora_account(&self, front: bool) {
+        self.following.come_to_front(front);
+    }
+
+    /// What another device of the listener plays or paused.
+    pub fn playing_elsewhere(&self) -> Option<PlayingElsewhere> {
+        let found = self.following.elsewhere()?;
+        let slug = self.accounts.slug_like(&found.song.provider);
+        let track = account::track(&found.song);
+        let playable = slug.is_some() && track.playable;
+        let slug = slug.unwrap_or(found.song.provider);
+        Some(PlayingElsewhere {
+            track: self.accounts.copier(&slug).track(&track),
+            device: account::called(&found.device).to_owned(),
+            position_ms: found.position_ms,
+            playing: found.playing,
+            playable,
+        })
+    }
+
+    /// Goes on here with what another device plays, from where it is there, and has that device pause.
+    /// Answers nothing when there is nothing this phone can play.
+    pub fn continue_here(&self) -> Option<Playback> {
+        let found = self.following.elsewhere()?;
+        let slug = self.accounts.slug_like(&found.song.provider)?;
+        let of_account = |song: &&account::Song| song.provider == found.song.provider;
+        let tracks: Vec<music::Track> = std::iter::once(&found.song)
+            .chain(found.next.iter().filter(of_account))
+            .map(account::track)
+            .collect();
+        if !tracks.first()?.playable {
+            return None;
+        }
+        if let Some(member) = self.following.member() {
+            self.runtime.spawn(async move {
+                if let Err(error) = account::take(&member).await {
+                    log::warn!("account: cannot pause the other devices: {error:#}");
+                }
+            });
+        }
+        Some(self.player.tap(Command::Continue {
+            slug,
+            tracks,
+            at: Duration::from_millis(found.position_ms),
+        }))
     }
 }
 

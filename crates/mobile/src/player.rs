@@ -320,6 +320,12 @@ pub(crate) enum Command {
         index: usize,
         origin: Option<Origin>,
     },
+    /// Goes on with what another device plays, its song first, from where it is there.
+    Continue {
+        slug: String,
+        tracks: Vec<music::Track>,
+        at: Duration,
+    },
     /// Plays a collection, in a random order with `shuffled`. It opens with the song at `opener`,
     /// or with one the player picks.
     PlayAny {
@@ -423,6 +429,7 @@ impl Command {
         matches!(
             self,
             Self::Play { .. }
+                | Self::Continue { .. }
                 | Self::PlayAny { .. }
                 | Self::Radio(_)
                 | Self::Toggle
@@ -450,6 +457,7 @@ impl Command {
             _ => matches!(
                 self,
                 Self::Play { .. }
+                    | Self::Continue { .. }
                     | Self::PlayAny { .. }
                     | Self::Radio(_)
                     | Self::Forget(_)
@@ -590,6 +598,24 @@ pub(crate) fn start(
         accounts,
         stock,
     }
+}
+
+/// The songs after the current one, as the Sonora account is told of them.
+fn ahead(
+    order: &Order<Origin>,
+    guests: &HashMap<String, String>,
+    slug: Option<&str>,
+) -> Vec<account::Song> {
+    order
+        .upcoming_uids()
+        .zip(order.upcoming())
+        .filter(|(_, track)| track.playable)
+        .take(account::MOST_NEXT)
+        .map(|(uid, track)| {
+            let owner = guests.get(uid).map(String::as_str).or(slug);
+            account::song(owner.unwrap_or_default(), track)
+        })
+        .collect()
 }
 
 /// A play as the history knows it.
@@ -973,8 +999,10 @@ impl Deck {
             Status::Loading | Status::Idle => None,
         };
         let jumped = playing.is_some() && std::mem::take(&mut self.jumped);
-        self.reports
-            .follow(playing, jumped, self.now(), self.streams.listened());
+        let (now, listened) = (self.now(), self.streams.listened());
+        self.reports.follow(playing, jumped, now, listened, || {
+            ahead(&self.order, &self.guests, self.slug.as_deref())
+        });
         self.count_play();
         self.pass_sections();
         self.wind_down();
@@ -995,6 +1023,11 @@ impl Deck {
                 index,
                 origin,
             } => self.play(slug, tracks, index, origin),
+            Command::Continue { slug, tracks, at } => {
+                if let Some(track) = self.queue_up(slug, tracks, 0, None) {
+                    self.load_at(&track, at, Start::Chosen);
+                }
+            }
             Command::PlayAny {
                 slug,
                 tracks,

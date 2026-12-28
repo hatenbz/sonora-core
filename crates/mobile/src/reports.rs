@@ -47,7 +47,7 @@ pub(crate) trait Scrobblers: Send + Sync {
 }
 
 /// Tells the listener's Sonora account what plays, or that nothing does.
-pub(crate) type Teller = Arc<dyn Fn(account::Playing) + Send + Sync>;
+pub(crate) type Teller = Arc<dyn Fn(account::Now) + Send + Sync>;
 
 /// One state report on its way to the provider that served the song.
 type Reported = (Arc<dyn MusicApi>, String, Report, Duration);
@@ -191,6 +191,11 @@ impl Reports {
         }
     }
 
+    #[cfg(test)]
+    pub fn tell_with(&mut self, teller: Teller) {
+        self.teller = teller;
+    }
+
     /// Reports that start over without a play under way. What waits to be sent stays.
     pub fn anew(self) -> Self {
         let mut fresh = Self::new(
@@ -232,13 +237,14 @@ impl Reports {
     }
 
     /// Follows the song after every change. `playing` is nothing while it loads, `jumped` says that
-    /// a seek landed and `listened` is how long it was heard so far.
+    /// a seek landed and `listened` is how long it was heard so far. `next` lists the songs after it.
     pub fn follow(
         &mut self,
         playing: Option<bool>,
         jumped: bool,
         position: Duration,
         listened: Duration,
+        next: impl FnOnce() -> Vec<account::Song>,
     ) {
         let (Some(heard), Some(playing)) = (&mut self.heard, playing) else {
             return;
@@ -253,7 +259,7 @@ impl Reports {
                 },
                 position,
             );
-            self.show(playing.then_some(position));
+            self.show(playing.then_some(position), next);
         } else if playing && heard.told.elapsed() >= BEAT {
             self.report(Report::Progress, position);
         }
@@ -317,7 +323,7 @@ impl Reports {
     fn hide(&mut self) {
         self.lines.values_mut().for_each(Line::hide);
         if std::mem::take(&mut self.told) {
-            (self.teller)(account::Playing::default());
+            (self.teller)(account::Now::Over);
         }
     }
 
@@ -368,12 +374,16 @@ impl Reports {
     }
 
     /// Shows the play to the services at a position, or takes it back.
-    fn show(&mut self, position: Option<Duration>) {
+    fn show(&mut self, position: Option<Duration>, next: impl FnOnce() -> Vec<account::Song>) {
         let Some(heard) = &self.heard else { return };
         self.told = position.is_some();
-        (self.teller)(account::Playing {
-            song: position.map(|_| heard.song.clone()),
-            position_ms: position.unwrap_or_default().as_millis() as u64,
+        (self.teller)(match position {
+            Some(position) => account::Now::Playing(Box::new(account::Playing {
+                song: Some(heard.song.clone()),
+                position_ms: position.as_millis() as u64,
+                next: next(),
+            })),
+            None => account::Now::Paused,
         });
         let telling = heard
             .play

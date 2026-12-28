@@ -323,6 +323,7 @@ impl Accounts {
     /// so this runs after the app's folders are known.
     pub fn new(settings: Settings) -> Self {
         let spotify = spotify::SpotifyProvider::from_env()
+            .without_browser()
             .with_browser_confirmation(|| SPOTIFY_THROUGH.to_owned());
         let spotify_lyrics = Arc::new(spotify.lyrics());
         let services: Vec<Arc<dyn MusicProvider>> = vec![
@@ -895,6 +896,21 @@ impl Accounts {
         if let Ok(provider) = self.provider(slug) {
             provider.sign_out();
         }
+    }
+
+    /// The account signed in here that can play what the account `slug` of another device does: the one of
+    /// the same slug, or else another one with the same service.
+    pub fn slug_like(&self, slug: &str) -> Option<String> {
+        let signed = held(&self.signed);
+        if signed.contains_key(slug) {
+            return Some(slug.to_owned());
+        }
+        let mut same: Vec<_> = signed
+            .keys()
+            .filter(|own| account::same_service(own, slug))
+            .collect();
+        same.sort_unstable();
+        same.first().map(|slug| slug.to_string())
     }
 
     /// Something that copies models of `slug` for the app and remembers every track it copies.

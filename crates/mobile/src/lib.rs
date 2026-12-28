@@ -366,6 +366,10 @@ impl Sonora {
         runtime.spawn(async move {
             guard::lasting("the word of what plays", || telling.pass_on()).await;
         });
+        let listening = following.clone();
+        runtime.spawn(async move {
+            guard::lasting("the word of other devices", || listening.listen()).await;
+        });
         let teller = following.clone();
         let player = player::start(
             runtime.handle(),
@@ -384,6 +388,8 @@ impl Sonora {
             ),
             listener,
         );
+        let pauser = player.clone();
+        following.pauses_with(move || pauser.send(player::Command::Aside));
         log::info!(
             "core: started with {} providers",
             accounts.providers().len()

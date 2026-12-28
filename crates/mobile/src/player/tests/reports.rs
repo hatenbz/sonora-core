@@ -282,3 +282,28 @@ async fn the_history_learns_how_long_each_play_was_heard() {
         .collect();
     assert_eq!(plays, [("a", Some(150), true), ("b", Some(5), false)]);
 }
+
+#[tokio::test]
+async fn the_music_of_another_device_goes_on_where_it_is_with_the_songs_after_it() {
+    let mut rig = Rig::new();
+    let at = Duration::from_secs(60);
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let teller = told.clone();
+    rig.deck.reports.tell_with(Arc::new(move |now| {
+        teller.lock().unwrap().push(now);
+    }));
+    rig.send(Command::Continue {
+        slug: "one".into(),
+        tracks: songs(&["a", "b", "c"]),
+        at,
+    });
+    assert_eq!(rig.deck.position, at);
+    let id = rig.deck.current_id();
+    rig.event(PlaybackEvent::Playing { id, at });
+    let told = told.lock().unwrap();
+    let Some(account::Now::Playing(playing)) = told.last() else {
+        panic!("{told:?}");
+    };
+    let next: Vec<_> = playing.next.iter().map(|song| song.name.as_str()).collect();
+    assert_eq!((playing.position_ms, next), (60_000, vec!["b", "c"]));
+}

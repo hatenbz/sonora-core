@@ -14,6 +14,9 @@ pub const SAME_PLAY_MS: i64 = 5 * 60 * 1_000;
 /// The most changes one [`Sync`] may carry. An app with more waiting sends them over several.
 pub const MOST_CHANGES: usize = 1_000;
 
+/// The most songs of the queue that [`Playing`] may tell of.
+pub const MOST_NEXT: usize = 25;
+
 /// `POST /api/session`: asks for a code to be mailed. A server without mail writes it to its log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskCode {
@@ -176,6 +179,27 @@ pub struct Playing {
     /// How far into the song playback is.
     #[serde(default)]
     pub position_ms: u64,
+    /// The songs after it, for another device that goes on from here. At most [`MOST_NEXT`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next: Vec<Song>,
+}
+
+/// What another device of the listener plays or paused, as the `playing` event of `GET /api/live` tells
+/// it. The event holds `null` when there is nothing to go on with.
+///
+/// The connection stays open. Its other events are `history`, once the history changed elsewhere, and
+/// `taken`, once another device called `POST /api/playing/take` to go on with the music.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Elsewhere {
+    pub song: Song,
+    /// What the listener knows the device by.
+    pub device: String,
+    /// How far into the song it was as the event was sent.
+    pub position_ms: u64,
+    /// Whether it plays. It is paused otherwise.
+    pub playing: bool,
+    #[serde(default)]
+    pub next: Vec<Song>,
 }
 
 #[cfg(test)]

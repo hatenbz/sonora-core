@@ -262,6 +262,15 @@ impl Handle {
                 index,
                 origin,
             } => return self.start(playback, slug, tracks, *index, origin, at),
+            Command::Continue {
+                slug,
+                tracks,
+                at: place,
+            } => {
+                let at = self.start(playback, slug, tracks, 0, &None, at);
+                playback.position_ms = place.as_millis() as u64;
+                return at;
+            }
             Command::PlayAny {
                 slug,
                 tracks,

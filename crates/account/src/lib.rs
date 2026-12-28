@@ -2,6 +2,9 @@
 //! and the one it holds the same. It is an account of its own and works whichever provider is signed
 //! in, or none. No UI toolkit underneath.
 
+mod live;
+mod now;
+
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -10,12 +13,14 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use archive::history::Store;
 use music::cover::signed::blank;
-use music::{Track, TrackId, credentials, tls};
+use music::{ArtistRef, ItemId, Track, TrackId, credentials, tls};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use wire::{Artist, AskCode, Enter, Entered, Synced};
 
-pub use wire::{Playing, Song};
+pub use live::{News, follow, take};
+pub use now::{GAP, Now, Told, pass_on};
+pub use wire::{Elsewhere, MOST_NEXT, Playing, Song};
 
 /// The official server.
 pub const OFFICIAL: &str = "https://dev.sono.rs";
@@ -119,12 +124,20 @@ pub async fn enter(server: &str, email: &str, code: &str) -> Result<Member> {
     enter_as(server, email, code, &device.to_string_lossy()).await
 }
 
+/// What stands before the name of a device in the list of the listener's devices.
+const APP: &str = "Sonora on ";
+
+/// What the listener calls the device the account knows as `device`.
+pub fn called(device: &str) -> &str {
+    device.strip_prefix(APP).unwrap_or(device)
+}
+
 /// [`enter`] for a device that says itself what it is called, as a phone does.
 pub async fn enter_as(server: &str, email: &str, code: &str, device: &str) -> Result<Member> {
     let entered = Enter {
         email: email.to_owned(),
         code: code.to_owned(),
-        device: Some(format!("Sonora on {device}")),
+        device: Some(format!("{APP}{device}")),
     };
     let request = http()
         .post(format!("{server}/api/session/code"))
@@ -193,11 +206,13 @@ pub fn song(provider: &str, track: &Track) -> Song {
                 .iter()
                 .map(|artist| Artist {
                     name: artist.name.clone(),
-                    ..Artist::default()
+                    id: artist.id.as_ref().map(|id| id.as_str().to_owned()),
+                    channel: artist.channel,
                 })
                 .collect(),
         },
         album: track.album.to_string(),
+        album_id: track.album_id.as_ref().map(|id| id.as_str().to_owned()),
         cover: track
             .cover
             .as_deref()
@@ -209,8 +224,47 @@ pub fn song(provider: &str, track: &Track) -> Song {
     }
 }
 
+/// The track that `song` stands for on a device signed in to the same service. It cannot be played
+/// when it is a file of another device.
+pub fn track(song: &Song) -> Track {
+    let names: Vec<&str> = song.artists.iter().map(|artist| &*artist.name).collect();
+    let id = (!song.track.is_empty()).then(|| TrackId::from(song.track.as_str()));
+    Track {
+        playable: id.is_some(),
+        id,
+        name: song.name.clone(),
+        artists: names.join(", ").into(),
+        artist_refs: song
+            .artists
+            .iter()
+            .map(|artist| ArtistRef {
+                name: artist.name.clone(),
+                id: artist.id.as_deref().map(ItemId::read),
+                channel: artist.channel,
+            })
+            .collect(),
+        album: song.album.as_str().into(),
+        album_id: song.album_id.as_deref().map(ItemId::read),
+        cover: song.cover.as_deref().map(Into::into),
+        duration: Duration::from_millis(song.duration_ms),
+        explicit: song.explicit,
+        ..Track::default()
+    }
+}
+
+/// Whether the slugs `one` and `other` stand for the same service. A second account with a service has a
+/// number behind the service's own slug.
+pub fn same_service(one: &str, other: &str) -> bool {
+    let service = |slug: &str| {
+        slug.split_once('-')
+            .map_or(slug, |(service, _)| service)
+            .to_owned()
+    };
+    service(one) == service(other)
+}
+
 /// Tells the account what plays here, or that nothing does.
-pub async fn playing(member: &Member, playing: &Playing) -> Result<()> {
+async fn playing(member: &Member, playing: &Playing) -> Result<()> {
     signed(member, Method::POST, "/api/playing", |request| {
         request.json(playing)
     })
