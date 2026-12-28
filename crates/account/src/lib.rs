@@ -18,7 +18,7 @@ use wire::{Artist, AskCode, Enter, Entered, Synced};
 pub use wire::{Playing, Song};
 
 /// The official server.
-pub const OFFICIAL: &str = "https://fm.sono.rs";
+pub const OFFICIAL: &str = "https://dev.sono.rs";
 /// The folder the sign-in is kept in, among those of the providers.
 const FOLDER: &str = "sonora";
 /// How long a request waits for its answer.
