@@ -4,6 +4,7 @@
 
 mod browser;
 pub mod connect;
+mod friends;
 mod live;
 mod now;
 
@@ -25,9 +26,13 @@ use wire::{AskCode, Enter, Entered, Synced};
 
 pub use archive::history::Favorite;
 pub use browser::Browser;
+pub use friends::{befriend, dismiss, friends, invite, unfriend};
 pub use live::{News, follow, introduce, order, pass_orders, take};
 pub use now::{GAP, Now, Told, pass_on};
-pub use wire::{Artist, Device, Elsewhere, MOST_NEXT, Order, Playing, Repeat, Song, Spot};
+pub use wire::{
+    Artist, Asked, Device, Elsewhere, Friend, Friends, Heard, Invited, MOST_NEXT, Order, Person,
+    Playing, Repeat, Song, Spot,
+};
 
 /// The official server.
 pub const OFFICIAL: &str = "https://dev.sono.rs";

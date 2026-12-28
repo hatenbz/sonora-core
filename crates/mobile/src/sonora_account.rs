@@ -303,6 +303,8 @@ impl Following {
                     hands.player.obey(*order);
                 }
             }
+            // the phones show no friends
+            News::Friends | News::Activity => {}
             News::Taken => {
                 if let Some(hands) = self.hands.get() {
                     (hands.pause)();
