@@ -71,6 +71,15 @@ pub async fn dismiss(member: &Member, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The name in what was typed or pasted to find someone: the name itself, one after an `@`, or the
+/// address of their page.
+pub fn named(typed: &str) -> &str {
+    let typed = typed.trim();
+    let name = typed.split_once("/user/").map_or(typed, |(_, name)| name);
+    let name = name.split(['/', '?', '#']).next().unwrap_or_default();
+    name.trim_start_matches('@')
+}
+
 /// The path of what concerns the listener called `name`, which is whatever was typed.
 fn path(name: &str, rest: Option<&str>) -> String {
     let mut url = Url::parse("http://account/api/friends").expect("the address is a constant");
@@ -83,6 +92,19 @@ fn path(name: &str, rest: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn someone_is_found_by_name_or_by_their_page() {
+        for typed in [
+            " ada ",
+            "@ada",
+            "https://sono.rs/user/ada",
+            "sono.rs/user/ada/songs?range=week",
+        ] {
+            assert_eq!(named(typed), "ada", "{typed}");
+        }
+        assert_eq!(named("  "), "");
+    }
 
     #[test]
     fn a_typed_name_stays_one_part_of_the_path() {
