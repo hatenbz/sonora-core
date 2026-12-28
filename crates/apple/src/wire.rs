@@ -350,6 +350,8 @@ pub struct Relation<'a> {
     /// that came back without one names a song Apple has since pulled.
     #[serde(deserialize_with = "loose")]
     pub data: Option<Vec<Resource<'a>>>,
+    /// Where the rest of the rows are, when Apple did not send all of them along.
+    pub next: Leaf<'a>,
 }
 
 /// The named views an artist or an album page is asked for.
@@ -370,6 +372,9 @@ pub struct Views<'a> {
     appears_on_albums: Relation<'a>,
     #[serde(rename = "related-albums", deserialize_with = "loose")]
     related_albums: Relation<'a>,
+    /// The other editions of an album, as Apple itself groups them.
+    #[serde(rename = "other-versions", deserialize_with = "loose")]
+    other_versions: Relation<'a>,
     #[serde(rename = "similar-artists", deserialize_with = "loose")]
     similar_artists: Relation<'a>,
     /// The artist's newest release, which Apple puts here before it comes out too.
@@ -747,6 +752,7 @@ impl<'a> Views<'a> {
             "singles" => &self.singles,
             "appears-on-albums" => &self.appears_on_albums,
             "related-albums" => &self.related_albums,
+            "other-versions" => &self.other_versions,
             "similar-artists" => &self.similar_artists,
             "latest-release" => &self.latest_release,
             _ => return &[],
@@ -1053,6 +1059,7 @@ pub fn album(value: &Resource) -> Option<Album> {
         .as_deref()
         .and_then(music::ReleaseDate::parse);
     Some(Album {
+        explicit: attributes.content_rating.as_str() == Some("explicit"),
         id: ItemId::provider(id),
         name: text(&attributes.name)?,
         artists: text(&attributes.artist_name).unwrap_or_default(),

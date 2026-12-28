@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use engine::Loudness;
-use futures::stream::{self, StreamExt as _};
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use jiff::civil::Date;
 use md5::{Digest as _, Md5};
 use music::cover::{self, CoverLimits};
@@ -27,7 +27,7 @@ use music::{
     Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, Isrc, ItemId, MediaKind, MusicApi,
     Offer, OutlineEntry, Page, Pages, Playlist, PlaylistDetail, PlaylistFolder, Quality, RadioSeed,
     SUGGESTIONS, SavedArtist, SignInFailure, SignInProblem, Stream, Track, UserProfile,
-    distinct_covers, escape,
+    distinct_covers, editions, escape,
 };
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -118,6 +118,11 @@ const LATEST: &[(&str, &str)] = &[("order", "DATE"), ("orderDirection", "DESC")]
 /// How many similar artists lend their releases to a thin album rail, and how many each lends.
 const SIMILAR_ARTISTS: usize = 6;
 const SIMILAR_RELEASES: usize = 2;
+/// How many releases of a similar artist are read to find those. A new album alone can take a
+/// dozen, as every version comes in several masters.
+const SIMILAR_LISTING: usize = 25;
+/// The most releases of an artist an album page looks for other versions among.
+const DISCOGRAPHY: usize = 500;
 
 /// How many times a playlist write is run while it finds the playlist stale, and how much
 /// longer each wait between runs is, so a write that followed the last within moments finds
@@ -141,6 +146,10 @@ const ADD_CHUNK: usize = 100;
 
 /// How many artist lookups run at once, for portraits and for an album's recommendations.
 const LOOKUPS: usize = 4;
+/// How many releases the published api answers for at once. It refuses more.
+const BATCH: usize = 20;
+/// How many songs of each release such an answer carries.
+const BATCH_SONGS: u32 = 20;
 /// The page size for Tidal's ranked artist songs.
 const ARTIST_TRACKS: usize = 1000;
 /// How many tracks a station asks for.
@@ -215,6 +224,10 @@ enum Scope {
 #[derive(Debug)]
 struct Stale;
 
+/// What a call for something Tidal does not have fails with.
+#[derive(Debug)]
+struct Gone;
+
 /// What a playback lookup answers: where the bytes are, and what Tidal says about the track.
 pub struct Playback {
     pub manifest: Manifest,
@@ -233,6 +246,14 @@ impl std::fmt::Display for Stale {
 }
 
 impl std::error::Error for Stale {}
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "tidal does not have it")
+    }
+}
+
+impl std::error::Error for Gone {}
 
 impl TidalClient {
     /// A session over stored or freshly approved credentials, not yet checked with Tidal.
@@ -448,6 +469,14 @@ impl TidalClient {
             }
             if status == StatusCode::PRECONDITION_FAILED {
                 return Err(Stale).with_context(|| {
+                    format!(
+                        "tidal refused {}: {message} ({status}, {sub_status})",
+                        path_of(url)
+                    )
+                });
+            }
+            if status == StatusCode::NOT_FOUND {
+                return Err(Gone).with_context(|| {
                     format!(
                         "tidal refused {}: {message} ({status}, {sub_status})",
                         path_of(url)
@@ -900,8 +929,8 @@ impl TidalClient {
     }
 
     /// The first `limit` of an artist's releases of one kind, for a rail that only shows a few.
-    /// `filter` is as [`Self::discography`] takes it, and the twins are left for
-    /// [`wire::distinct`] to fold.
+    /// `filter` is as [`Self::discography`] takes it, or `ALL` for albums, EPs and singles in one
+    /// answer, and the twins are left for [`wire::distinct`] to fold.
     async fn releases(
         &self,
         artist_id: &str,
@@ -913,6 +942,18 @@ impl TidalClient {
         query.extend(filter.map(|filter| ("filter", filter)));
         let page = self.get(&releases_path(artist_id), &query).await?;
         Ok(wire::release_list(&page))
+    }
+
+    /// The album `album_id` and the other versions Tidal's own page of it lists, five at most.
+    /// Empty when the page cannot be read.
+    async fn named_versions(&self, album_id: &str) -> Vec<wire::Release> {
+        let mut query = WEB.to_vec();
+        query.push(("albumId", album_id));
+        self.get("/pages/album", &query)
+            .await
+            .map(|page| wire::page_versions(&page))
+            .inspect_err(|error| log::debug!("tidal: versions of {album_id}: {error:#}"))
+            .unwrap_or_default()
     }
 
     /// Every one of an artist's releases of one kind. No `filter` lists albums,
@@ -929,6 +970,57 @@ impl TidalClient {
             .collect();
         self.all(&releases_path(artist_id), &query, PAGE, wire::release_list)
             .await
+    }
+
+    /// The songs of `releases` by release id, [`BATCH`] releases to a request. It leaves out every
+    /// release it did not get whole, for [`Self::songs_of`] to read one by one.
+    async fn batched_songs(&self, releases: &[Album]) -> HashMap<ItemId, Vec<Track>> {
+        let short: Vec<Album> = releases
+            .iter()
+            .filter(|release| release.track_count <= BATCH_SONGS)
+            .cloned()
+            .collect();
+        let batches: Vec<Vec<Album>> = short.chunks(BATCH).map(<[Album]>::to_vec).collect();
+        stream::iter(batches)
+            .map(|batch| async move {
+                let ids: Vec<&str> = batch.iter().map(|release| release.id.as_str()).collect();
+                let ids = ids.join(",");
+                let query = [("filter[id]", ids.as_str()), ("include", "items.artists")];
+                self.read(OPENAPI, "/albums", &query)
+                    .await
+                    .map(|answer| wire::release_songs(&answer, &batch))
+                    .inspect_err(|error| {
+                        log::warn!(
+                            "tidal: cannot read {} releases at once: {error:#}",
+                            batch.len()
+                        );
+                    })
+                    .unwrap_or_default()
+            })
+            .buffer_unordered(LOOKUPS)
+            .flat_map(stream::iter)
+            .collect()
+            .await
+    }
+
+    /// The songs Tidal ranks for an artist, the most popular first.
+    async fn ranked_songs(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let path = format!("/artists/{}/toptracks", escape::component(artist_id));
+        self.all(&path, &[], ARTIST_TRACKS, wire::track_list)
+            .await
+            .context("cannot load the artist's tracks")
+    }
+
+    /// The songs of one release, none when Tidal no longer has it.
+    async fn songs_of(&self, release: &Album) -> Result<Vec<Track>> {
+        let path = format!("/albums/{}/tracks", escape::component(release.id.as_str()));
+        match self.all(&path, &[], PAGE, wire::track_list).await {
+            Err(error) if error.is::<Gone>() => {
+                log::warn!("tidal: {} is listed but gone: {error:#}", release.id);
+                Ok(Vec::new())
+            }
+            songs => songs,
+        }
     }
 
     /// An artist's releases of one kind from `since` onwards, and whether there are older ones.
@@ -1379,12 +1471,47 @@ impl MusicApi for TidalClient {
     }
 
     async fn artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
-        let path = format!("/artists/{}/toptracks", escape::component(artist_id));
-        let tracks = self
-            .all(&path, &[], ARTIST_TRACKS, wire::track_list)
-            .await
-            .context("cannot load the artist's tracks")?;
+        let tracks = self.ranked_songs(artist_id).await?;
         Ok(music::artist_songs(tracks, artist_id))
+    }
+
+    /// The track lists of the artist's releases, with what Tidal ranks among their songs and no
+    /// release of theirs holds. It fails rather than answer with a part of them, apart from a
+    /// release Tidal lists and no longer has.
+    async fn all_artist_tracks(&self, artist_id: &str) -> Result<Vec<Track>> {
+        let (ranked, albums, singles) = tokio::join!(
+            self.ranked_songs(artist_id),
+            self.discography(artist_id, None),
+            self.discography(artist_id, Some("EPSANDSINGLES")),
+        );
+        let mut tracks = ranked?;
+        let mut releases = albums.context("cannot load the artist's albums")?;
+        releases.extend(singles.context("cannot load the artist's singles")?);
+        let releases = wire::masters(releases);
+        let mut songs = self.batched_songs(&releases).await;
+        let unread: Vec<Album> = releases
+            .iter()
+            .filter(|release| !songs.contains_key(&release.id))
+            .cloned()
+            .collect();
+        let read: Vec<_> = stream::iter(unread)
+            .map(|release| async move {
+                let songs = self.songs_of(&release).await?;
+                anyhow::Ok((release.id, songs))
+            })
+            .buffer_unordered(LOOKUPS)
+            .try_collect()
+            .await
+            .context("cannot load the songs of the artist's releases")?;
+        songs.extend(read);
+        let listed = releases
+            .iter()
+            .filter_map(|release| songs.remove(&release.id));
+        tracks.extend(listed.flatten());
+        Ok(music::discography(
+            music::credited(tracks, artist_id),
+            &releases,
+        ))
     }
 
     async fn artist_profile(&self, artist_id: &str) -> Result<ArtistProfile> {
@@ -1659,25 +1786,31 @@ impl MusicApi for TidalClient {
         artist_id: Option<&str>,
     ) -> Result<AlbumCatalogue> {
         let Some(artist_id) = artist_id else {
-            return Ok(AlbumCatalogue::default());
+            let named = self.named_versions(album_id).await;
+            return Ok(AlbumCatalogue {
+                versions: wire::versions(Vec::new(), named, album_id).shown,
+                ..AlbumCatalogue::default()
+            });
         };
-        let (more_by, similar) = tokio::join!(
-            // Twice as many as the rail shows, so twins folded away still leave it full.
-            self.releases(artist_id, None, SUGGESTIONS * 2),
+        let (releases, similar, named) = tokio::join!(
+            self.releases(artist_id, Some("ALL"), DISCOGRAPHY),
             self.similar_artists(artist_id),
+            self.named_versions(album_id),
         );
         // Nothing read at all is an error rather than an empty rail, so the catalog does not
         // keep the empty answer for the rest of the session.
-        let (more_by, similar) = match (more_by, similar) {
+        let (releases, similar) = match (releases, similar) {
             (Err(error), Err(_)) => return Err(error.context("cannot read any recommendations")),
-            (more_by, similar) => (more_by.unwrap_or_default(), similar.unwrap_or_default()),
+            (releases, similar) => {
+                if let Err(error) = &releases {
+                    log::warn!("tidal: cannot read more from artist {artist_id}: {error:#}");
+                }
+                (releases.unwrap_or_default(), similar.unwrap_or_default())
+            }
         };
-        let mut seen = HashSet::from([ItemId::provider(album_id)]);
-        let mut liked: Vec<Album> = wire::distinct(wire::without(more_by, album_id))
-            .into_iter()
-            .filter(|album| seen.insert(album.id.clone()))
-            .take(SUGGESTIONS)
-            .collect();
+        let more_by = wire::full_length(releases.clone());
+        let versions = wire::versions(releases, named, album_id);
+        let mut liked = editions::distinct(wire::distinct(wire::without(more_by, &versions.ids)));
         if liked.len() < SUGGESTIONS {
             let lenders: Vec<String> = similar
                 .iter()
@@ -1685,28 +1818,34 @@ impl MusicApi for TidalClient {
                 .map(|artist| artist.id.to_string())
                 .collect();
             let lent = stream::iter(lenders)
-                .map(|id| async move {
-                    let releases = self.releases(&id, None, SIMILAR_RELEASES * 2).await?;
-                    anyhow::Ok(
-                        wire::distinct(releases)
-                            .into_iter()
-                            .take(SIMILAR_RELEASES)
-                            .collect::<Vec<_>>(),
-                    )
+                .map(|id| {
+                    let versions = &versions;
+                    async move {
+                        let releases = self.releases(&id, None, SIMILAR_LISTING).await?;
+                        let others = wire::distinct(wire::without(releases, &versions.ids));
+                        anyhow::Ok(
+                            editions::distinct(others)
+                                .into_iter()
+                                .take(SIMILAR_RELEASES)
+                                .collect::<Vec<_>>(),
+                        )
+                    }
                 })
                 .buffered(LOOKUPS)
                 .collect::<Vec<_>>()
                 .await;
-            for album in lent.into_iter().flatten().flatten() {
-                if liked.len() >= SUGGESTIONS {
-                    break;
-                }
-                if seen.insert(album.id.clone()) {
-                    liked.push(album);
-                }
-            }
+            let mut seen: HashSet<ItemId> = liked.iter().map(|album| album.id.clone()).collect();
+            liked.extend(
+                lent.into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|album| seen.insert(album.id.clone())),
+            );
+            liked = editions::distinct(liked);
         }
+        liked.truncate(SUGGESTIONS);
         Ok(AlbumCatalogue {
+            versions: versions.shown,
             also_like: liked,
             similar,
         })

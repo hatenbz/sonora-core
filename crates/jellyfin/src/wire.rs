@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use music::escape;
+use music::fitted;
 use music::{
     Album, ArtistRef, CoverSize, Credit, Encoding, Genre, ItemId, LyricsLine, LyricsWord, Playlist,
     ReleaseType, SavedArtist, Track, TrackId, TrackMeta, UserProfile, Voice, iso_8601_to_epoch,
@@ -21,6 +22,8 @@ pub const COVER: u32 = 300;
 pub const COVER_LARGE: u32 = 1200;
 /// The album artist Jellyfin and most taggers credit a compilation to.
 const VARIOUS: &str = "Various Artists";
+/// What Jellyfin calls the MusicBrainz release group among an item's ids.
+const RELEASE_GROUP: &str = "MusicBrainzReleaseGroup";
 
 /// The answer to `POST /Users/AuthenticateByName` and `POST /Users/AuthenticateWithQuickConnect`.
 #[derive(Debug, Default, Deserialize)]
@@ -81,6 +84,8 @@ pub struct Item {
     pub studios: Vec<NameId>,
     pub people: Vec<Person>,
     pub media_streams: Vec<MediaStream>,
+    /// The item's ids on other services, by the name of the service.
+    pub provider_ids: HashMap<String, Option<String>>,
     pub container: Option<String>,
 }
 
@@ -231,6 +236,15 @@ impl Item {
         )
     }
 
+    /// The MusicBrainz release group of an album, which its editions and remasters share.
+    pub fn release_group(&self) -> Option<String> {
+        self.provider_ids
+            .get(RELEASE_GROUP)
+            .cloned()
+            .flatten()
+            .filter(|group| !group.is_empty())
+    }
+
     fn primary_tag(&self) -> Option<&str> {
         self.image_tags
             .get("Primary")
@@ -363,6 +377,7 @@ impl Covers {
             false => ReleaseType::Album,
         };
         Album {
+            explicit: false,
             id: ItemId::provider(item.id),
             name: item.name.unwrap_or_default(),
             artists,
@@ -427,10 +442,12 @@ impl Covers {
     }
 
     pub fn genre(&self, item: Item) -> Genre {
+        let mut name = item.name.clone().unwrap_or_default();
+        fitted::name(&mut name);
         Genre {
             cover: self.of(&item, COVER),
             id: ItemId::provider(item.id),
-            name: item.name.unwrap_or_default(),
+            name,
         }
     }
 }
