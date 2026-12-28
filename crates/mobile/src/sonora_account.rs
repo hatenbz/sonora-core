@@ -5,12 +5,13 @@
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use account::{Elsewhere, GAP, Member, News, Now, Refusal, Told};
+use account::{Elsewhere, GAP, Member, News, Now, Order, Refusal, Told};
 use anyhow::{Context as _, Result};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{Notify, watch};
 
 use crate::history::History;
-use crate::models::Track;
+use crate::player::far::OtherDevice;
 use crate::player::{Command, Playback};
 use crate::{CoreError, Sonora};
 
@@ -39,20 +40,6 @@ pub enum HistorySync {
     Waiting,
 }
 
-/// What another device of the listener plays or paused, for this phone to go on with.
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct PlayingElsewhere {
-    pub track: Track,
-    /// What the listener knows the device by.
-    pub device: String,
-    /// How far into the song it is right now.
-    pub position_ms: u64,
-    /// Whether it plays. It is paused otherwise.
-    pub playing: bool,
-    /// Whether this phone is signed in to the service the song is from.
-    pub playable: bool,
-}
-
 /// How a step of the sign-in went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum SonoraEntry {
@@ -77,8 +64,10 @@ pub trait SonoraAccountWatcher: Send + Sync {
     fn history_changed(&self);
     /// The phone was signed out from elsewhere.
     fn dismissed(&self);
-    /// Another device started, moved or stopped its song.
+    /// Another device came, went, or started or stopped its song.
     fn elsewhere(&self);
+    /// Another device has the phone play at `percent` of its volume.
+    fn volume(&self, percent: u8);
 }
 
 /// What the account may ask of the player.
@@ -87,6 +76,8 @@ pub(crate) struct Hands {
     pub pause: Box<dyn Fn() + Send + Sync>,
     /// Fetches a song another device plays, in case the listener goes on with it here.
     pub warm: Box<dyn Fn(&account::Song) + Send + Sync>,
+    /// Shows the other devices and takes their orders.
+    pub player: crate::player::Handle,
 }
 
 struct State {
@@ -197,6 +188,9 @@ impl Following {
     /// Takes in whether the app is in front.
     pub fn come_to_front(&self, front: bool) {
         let before = self.front.send_replace(front);
+        if let (true, false, Some(hands)) = (before, front, self.hands.get()) {
+            hands.player.stage().left();
+        }
         if front && !before {
             self.reconnected();
         }
@@ -222,7 +216,7 @@ impl Following {
                 let Some(member) = &member else {
                     return std::future::pending().await;
                 };
-                account::follow(member, &self.hurry, |news| self.hear(news)).await;
+                account::follow(member, "phone", &self.hurry, |news| self.hear(news)).await;
                 // the sync finds out by itself that the sign-in ended
                 self.sync_now();
                 std::future::pending::<()>().await
@@ -262,6 +256,9 @@ impl Following {
     fn hear(&self, news: News) {
         match news {
             News::Open => {
+                if let Some(hands) = self.hands.get() {
+                    hands.player.stage().opened();
+                }
                 self.sync_now();
                 // the account may have forgotten what plays here
                 self.news
@@ -274,7 +271,23 @@ impl Following {
                 {
                     (hands.warm)(&found.song);
                 }
+                if let Some(hands) = self.hands.get() {
+                    hands.player.stage().found(found.as_deref().cloned());
+                }
                 self.turn(found.map(|found| (*found, Instant::now())));
+            }
+            News::Devices(devices) => {
+                if let Some(hands) = self.hands.get() {
+                    hands.player.stage().connected(devices);
+                }
+                self.tell_app(|watcher| watcher.elsewhere());
+            }
+            News::Order(order) => {
+                if let Order::Volume { percent } = *order {
+                    self.tell_app(|watcher| watcher.volume(percent.min(100)));
+                } else if let Some(hands) = self.hands.get() {
+                    hands.player.obey(*order);
+                }
             }
             News::Taken => {
                 if let Some(hands) = self.hands.get() {
@@ -312,6 +325,32 @@ impl Following {
             found.position_ms = found.position_ms.min(found.song.duration_ms);
         }
         Some(found)
+    }
+
+    /// Takes the orders for other devices to the account, and has the clock of the one on the stage go on.
+    pub async fn send_orders(&self, orders: &tokio::sync::Mutex<UnboundedReceiver<(i64, Order)>>) {
+        let mut orders = orders.lock().await;
+        loop {
+            let order = tokio::select! {
+                order = orders.recv() => order,
+                () = tokio::time::sleep(Duration::from_secs(1)) => {
+                    if let Some(hands) = self.hands.get() {
+                        hands.player.stage().tick();
+                    }
+                    continue;
+                }
+            };
+            let Some((to, order)) = order else { return };
+            let Some(member) = self.member() else {
+                continue;
+            };
+            if let Err(error) = account::order(&member, to, order).await {
+                log::warn!("account: the other device cannot be reached: {error:#}");
+                if let Some(hands) = self.hands.get() {
+                    hands.player.stage().lost();
+                }
+            }
+        }
     }
 
     /// Syncs whenever that is asked for and after every change made here.
@@ -517,25 +556,47 @@ impl Sonora {
         self.following.come_to_front(front);
     }
 
-    /// What another device of the listener plays or paused.
-    pub fn playing_elsewhere(&self) -> Option<PlayingElsewhere> {
-        let found = self.following.elsewhere()?;
-        let slug = self.accounts.slug_like(&found.song.provider);
-        let track = account::track(&found.song);
-        let playable = slug.is_some() && track.playable;
-        let slug = slug.unwrap_or(found.song.provider);
-        Some(PlayingElsewhere {
-            track: self.accounts.copier(&slug).track(&track),
-            device: account::called(&found.device).to_owned(),
-            position_ms: found.position_ms,
-            playing: found.playing,
-            playable,
-        })
+    /// The other devices of the listener that are connected right now.
+    pub fn other_devices(&self) -> Vec<OtherDevice> {
+        self.player.stage().devices()
     }
 
+    /// Chooses where the music plays. The player shows the device `id` and controls it from then on, and
+    /// what plays on the phone goes on there. Nothing stands for this phone, which goes on with what the
+    /// chosen device plays. Answers what the player shows now.
+    pub fn choose_device(&self, id: Option<i64>) -> Playback {
+        match id {
+            Some(id) => {
+                if self.player.stage().choose(id) {
+                    self.player.send_own(Command::Aside);
+                }
+            }
+            None if self.player.stage().away() == Some(true) => {
+                if let Some(playback) = self.continue_here() {
+                    return playback;
+                }
+                self.player.stage().come_back();
+            }
+            None => self.player.stage().come_back(),
+        }
+        self.player.playback()
+    }
+
+    /// Says how loud the phone plays, in percent, whenever that changed.
+    pub fn tell_volume(&self, percent: u8) {
+        self.player.sounds_at(percent.min(100));
+    }
+
+    /// Sets the volume of the chosen device, in percent.
+    pub fn set_away_volume(&self, percent: u8) {
+        self.player.stage().set_volume(percent.min(100));
+    }
+}
+
+impl Sonora {
     /// Goes on here with what another device plays, from where it is there, and has that device pause.
     /// Answers nothing when there is nothing this phone can play.
-    pub fn continue_here(&self) -> Option<Playback> {
+    fn continue_here(&self) -> Option<Playback> {
         let found = self.following.elsewhere()?;
         let slug = self.accounts.slug_like(&found.song.provider)?;
         let of_account = |song: &&account::Song| song.provider == found.song.provider;
@@ -553,6 +614,7 @@ impl Sonora {
                 }
             });
         }
+        self.player.stage().come_back();
         Some(self.player.tap(Command::Continue {
             slug,
             tracks,

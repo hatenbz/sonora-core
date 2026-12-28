@@ -27,6 +27,7 @@ pub(crate) type Calls = Arc<Mutex<Vec<String>>>;
 
 mod denied;
 mod devices;
+mod far;
 mod foresight;
 mod listening;
 mod passing;
@@ -545,6 +546,20 @@ impl Rig {
         );
     }
 
+    /// What stands between this deck and the app, with `orders` for other devices.
+    fn stage(
+        &self,
+        orders: UnboundedSender<(i64, account::Order)>,
+    ) -> Arc<crate::player::far::Stage> {
+        Arc::new(crate::player::far::Stage::new(
+            self.told.clone(),
+            self.deck.shown.clone(),
+            Arc::default(),
+            self.deck.accounts.clone(),
+            orders,
+        ))
+    }
+
     /// The way in to this deck, whose commands wait until the test carries them out.
     fn handle(&self) -> Handle {
         Handle {
@@ -554,6 +569,7 @@ impl Rig {
             taps: Arc::default(),
             accounts: self.deck.accounts.clone(),
             stock: self.stock.clone(),
+            stage: self.stage(tokio::sync::mpsc::unbounded_channel().0),
         }
     }
 

@@ -237,12 +237,12 @@ impl Reports {
     }
 
     /// Follows the song after every change. `playing` is nothing while it loads, `jumped` says that
-    /// a seek landed and `listened` is how long it was heard so far. `more` is what
+    /// a seek landed, `relined` that the queue changed, and `listened` is how long it was heard so far. `more` is what
     /// else the Sonora account is told of it.
     pub fn follow(
         &mut self,
         playing: Option<bool>,
-        jumped: bool,
+        (jumped, relined): (bool, bool),
         position: Duration,
         listened: Duration,
         more: impl FnOnce() -> account::Playing,
@@ -260,7 +260,10 @@ impl Reports {
                 },
                 position,
             );
-            self.show(playing.then_some(position), more);
+            self.show(playing, position);
+            self.tell(playing, position, more());
+        } else if relined {
+            self.tell(playing, position, more());
         } else if playing && heard.told.elapsed() >= BEAT {
             self.report(Report::Progress, position);
         }
@@ -375,17 +378,9 @@ impl Reports {
     }
 
     /// Shows the play to the services at a position, or takes it back.
-    fn show(&mut self, position: Option<Duration>, more: impl FnOnce() -> account::Playing) {
+    fn show(&mut self, playing: bool, position: Duration) {
         let Some(heard) = &self.heard else { return };
-        self.told = position.is_some();
-        (self.teller)(match position {
-            Some(position) => account::Now::Playing(Box::new(account::Playing {
-                song: Some(heard.song.clone()),
-                position_ms: position.as_millis() as u64,
-                ..more()
-            })),
-            None => account::Now::Paused,
-        });
+        let position = playing.then_some(position);
         let telling = heard
             .play
             .as_ref()
@@ -403,6 +398,22 @@ impl Reports {
                 _ => line.hide(),
             }
         }
+    }
+
+    /// Tells the Sonora account where the song is, with what `more` says of the queue.
+    fn tell(&mut self, playing: bool, position: Duration, more: account::Playing) {
+        let Some(heard) = &self.heard else { return };
+        self.told = true;
+        let told = Box::new(account::Playing {
+            song: Some(heard.song.clone()),
+            position_ms: position.as_millis() as u64,
+            paused: !playing,
+            ..more
+        });
+        (self.teller)(match playing {
+            true => account::Now::Playing(told),
+            false => account::Now::Paused(told),
+        });
     }
 
     fn report(&mut self, report: Report, position: Duration) {

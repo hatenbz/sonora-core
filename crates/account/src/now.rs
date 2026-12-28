@@ -14,7 +14,8 @@ use crate::Member;
 pub enum Now {
     /// It plays from `position_ms` on.
     Playing(Box<Playing>),
-    Paused,
+    /// It is paused at `position_ms`, with [`Playing::paused`] set.
+    Paused(Box<Playing>),
     /// The song is over or was left. The next one usually follows within [`GAP`], so the account is
     /// only told once it did not.
     Over,
@@ -51,7 +52,8 @@ pub async fn pass_on(mut news: Receiver<Told>, member: impl Fn() -> Option<Arc<M
                 playing.position_ms += since.elapsed().as_millis() as u64;
                 *playing
             }
-            Now::Paused | Now::Over => Playing::default(),
+            Now::Paused(playing) => *playing,
+            Now::Over => Playing::default(),
         };
         if let Err(error) = crate::playing(&member, &playing).await {
             log::warn!("account: cannot tell what plays: {error:#}");
