@@ -33,7 +33,8 @@ fn spotify_at(port: u16) -> (Arc<Accounts>, std::path::PathBuf) {
         client_id: "client".into(),
         redirect_uri: format!("http://127.0.0.1:{port}/login"),
         cache_dir: folder.clone(),
-    });
+    })
+    .without_browser();
     let lyrics = Arc::new(provider.lyrics());
     (
         Arc::new(Accounts::with(
@@ -46,8 +47,7 @@ fn spotify_at(port: u16) -> (Arc<Accounts>, std::path::PathBuf) {
     )
 }
 
-/// The provider also starts the system browser here, and that process holds the port for the
-/// instant between its fork and its exec. The phone has no such program to start.
+/// Gives a sign-in that ended a moment to let go of the port.
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }

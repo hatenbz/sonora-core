@@ -21,6 +21,7 @@ mod streams;
 mod wire;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -78,6 +79,12 @@ impl SpotifyProvider {
     /// Supplies the browser confirmation in the application's current language.
     pub fn with_browser_confirmation(mut self, message: fn() -> String) -> Self {
         self.browser_confirmation = message;
+        self
+    }
+
+    /// Leaves it to the app to show the sign-in page it is prompted with, rather than open a browser.
+    pub fn without_browser(self) -> Self {
+        self.account.shows_page.store(true, Ordering::Relaxed);
         self
     }
 

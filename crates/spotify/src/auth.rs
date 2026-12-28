@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as SyncMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result, anyhow};
 use base64::Engine as _;
@@ -29,6 +30,8 @@ pub struct AuthConfig {
 /// Shares a restored Spotify session across the provider and lyrics lookups.
 pub(super) struct Account {
     pub(super) config: AuthConfig,
+    /// Whether the app shows the sign-in page by itself, so no browser is opened for it.
+    pub(super) shows_page: AtomicBool,
     restoring: Mutex<()>,
     cached: SyncMutex<Cached>,
 }
@@ -43,6 +46,7 @@ impl Account {
     pub(super) fn new(config: AuthConfig) -> Self {
         Self {
             config,
+            shows_page: AtomicBool::new(false),
             restoring: Mutex::new(()),
             cached: SyncMutex::default(),
         }
@@ -60,7 +64,9 @@ impl Account {
                 success_message,
                 |url| {
                     prompt(SignInPrompt::Url(url.to_owned()));
-                    open::that_in_background(url);
+                    if !self.shows_page.load(Ordering::Relaxed) {
+                        open::that_in_background(url);
+                    }
                 },
             );
             (cached.generation, login)
