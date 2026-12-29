@@ -64,6 +64,7 @@ const SCHEMA: &str = "
         work TEXT PRIMARY KEY,
         artist TEXT NOT NULL,
         title TEXT NOT NULL,
+        loved_at INTEGER,
         gone_at INTEGER
     ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS forgotten_plays (

@@ -60,31 +60,51 @@ impl Store {
         let held = rows(&transaction)?;
         transaction.commit().context("cannot read the favorites")?;
 
-        let removed = held.values().filter(|song| song.at.is_some());
-        let mut removed: Vec<Mark> = removed.map(Favorite::mark).collect();
+        let removed = held.values().filter_map(|held| match held {
+            Held::Gone(song) => Some(song.mark()),
+            Held::Told(_) => None,
+        });
+        let mut removed: Vec<Mark> = removed.collect();
         removed.sort_by_key(|mark| mark.at);
 
-        let mut added: Vec<Mark> = Vec::new();
+        // each song once, with the days its releases were first and last liked
+        let mut news: Vec<(Mark, Option<i64>)> = Vec::new();
         let mut places: HashMap<String, usize> = HashMap::new();
         for song in favorites {
             let key = song.key();
-            let news = match held.get(&key).map(|held| held.at) {
+            let is_new = match held.get(&key) {
                 None => true,
-                Some(None) => false,
+                // liked again since, which matters when the song was removed on the website
+                Some(Held::Told(at)) => song.at > *at,
                 // liked again, unless the provider still lists the like that was taken back
-                Some(gone) => song.at > gone,
+                Some(Held::Gone(gone)) => song.at > gone.at,
             };
-            if !news {
+            if !is_new {
                 continue;
             }
             match places.get(&key) {
-                Some(&place) => added[place].at = earliest(added[place].at, song.at),
+                Some(&place) => {
+                    let (first, last) = &mut news[place];
+                    first.at = earliest(first.at, song.at);
+                    *last = song.at.max(*last);
+                }
                 None => {
-                    places.insert(key, added.len());
-                    added.push(song.mark());
+                    places.insert(key, news.len());
+                    news.push((song.mark(), song.at));
                 }
             }
         }
+        // the account shows the first day, and tells from the last one whether a removal is out of date
+        let added = news
+            .into_iter()
+            .flat_map(|(first, last)| {
+                let again = (last > first.at).then(|| Mark {
+                    at: last,
+                    ..first.clone()
+                });
+                std::iter::once(first).chain(again)
+            })
+            .collect();
         Ok(requests(removed, added, turn))
     }
 
@@ -107,11 +127,13 @@ impl Store {
         for song in &sent.asked.added {
             transaction
                 .prepare_cached(
-                    "INSERT OR IGNORE INTO account_loves (work, artist, title) VALUES (?, ?, ?)",
+                    "INSERT INTO account_loves (work, artist, title, loved_at) VALUES (?, ?, ?, ?)
+                     ON CONFLICT (work) DO UPDATE SET
+                         loved_at = MAX(COALESCE(loved_at, excluded.loved_at), COALESCE(excluded.loved_at, loved_at))",
                 )
                 .and_then(|mut query| {
                     let key = work::key(&song.artist, &song.title);
-                    query.execute(params![key, song.artist, song.title])
+                    query.execute(params![key, song.artist, song.title, song.at])
                 })
                 .context("cannot keep what the account was told")?;
         }
@@ -185,19 +207,31 @@ fn requests(removed: Vec<Mark>, added: Vec<Mark>, turn: i64) -> Vec<Untold> {
     removals.chain(additions).map(part).collect()
 }
 
-/// The songs the account was told of by their key, and with a time the likes that were taken back since.
-fn rows(connection: &Connection) -> Result<HashMap<String, Favorite>> {
+/// What the account knows of a song.
+enum Held {
+    /// It was told of the song, liked last on this day where the provider says so.
+    Told(Option<i64>),
+    /// The like was taken back since, at the time of the song.
+    Gone(Favorite),
+}
+
+/// The songs the account was told of, by their key.
+fn rows(connection: &Connection) -> Result<HashMap<String, Held>> {
     connection
-        .prepare_cached("SELECT work, artist, title, gone_at FROM account_loves")
+        .prepare_cached("SELECT work, artist, title, gone_at, loved_at FROM account_loves")
         .and_then(|mut query| {
             query
                 .query_map([], |row| {
-                    let song = Favorite {
-                        artist: row.get(1)?,
-                        title: row.get(2)?,
-                        at: row.get(3)?,
+                    let gone: Option<i64> = row.get(3)?;
+                    let held = match gone {
+                        Some(_) => Held::Gone(Favorite {
+                            artist: row.get(1)?,
+                            title: row.get(2)?,
+                            at: gone,
+                        }),
+                        None => Held::Told(row.get(4)?),
                     };
-                    Ok((row.get(0)?, song))
+                    Ok((row.get(0)?, held))
                 })?
                 .collect()
         })
@@ -269,7 +303,11 @@ mod tests {
             tell(&store, &both),
             [
                 vec![],
-                vec![("Old".into(), Some(3)), ("Undated".into(), None)]
+                vec![
+                    ("Old".into(), Some(3)),
+                    ("Old".into(), Some(5)),
+                    ("Undated".into(), None)
+                ]
             ]
         );
         assert_eq!(tell(&store, &both), [vec![], vec![]]);
@@ -288,6 +326,18 @@ mod tests {
         assert_eq!(tell(&store, &favorites[..1]), [vec![], vec![]]);
         assert_eq!(tell(&store, &[]), [vec![], vec![]]);
         assert_eq!(tell(&store, &favorites), [vec![], vec![]]);
+    }
+
+    /// The song may have been removed on the website since, which this device does not hear of.
+    #[test]
+    fn a_song_liked_again_in_the_app_of_its_service_is_told_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = store(&folder);
+        tell(&store, &[song("Song", Some(5)), song("Undated", None)]);
+        let again = [song("Song", Some(9)), song("Undated", None)];
+        assert_eq!(tell(&store, &again), [vec![], one("Song", Some(9))]);
+        assert_eq!(tell(&store, &again), [vec![], vec![]]);
+        assert_eq!(tell(&store, &[song("Song", Some(5))]), [vec![], vec![]]);
     }
 
     #[test]
