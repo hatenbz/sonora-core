@@ -39,6 +39,8 @@ const PROXY_VARIABLES: [&str; 6] = [
 
 /// The origins of the servers the listener signed in to.
 static SERVERS: RwLock<Vec<String>> = RwLock::new(Vec::new());
+/// The folders [`share`] was told of, each ending in a slash.
+static SHARED: RwLock<Vec<String>> = RwLock::new(Vec::new());
 /// The hosts of the pictures somebody else picked.
 static DISTRUSTED: LazyLock<RwLock<HashSet<String>>> = LazyLock::new(RwLock::default);
 /// The hosts of the proxies the environment names, in lower case.
@@ -108,6 +110,26 @@ pub fn trust(server: &str) {
     }
 }
 
+/// Lets other listeners name the pictures in `folder`, an address ending in a slash on a server the
+/// listener signed in to. Only names made of hexadecimal digits count, so nobody can have this app
+/// ask that server for anything else.
+pub fn share(folder: &str) {
+    let mut shared = SHARED.write().unwrap_or_else(PoisonError::into_inner);
+    if !shared.iter().any(|known| known == folder) {
+        shared.push(folder.to_owned());
+    }
+}
+
+/// Whether `url` is a picture in a folder [`share`] was told of.
+fn is_shared(url: &Url) -> bool {
+    SHARED
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter_map(|folder| url.as_str().strip_prefix(folder.as_str()))
+        .any(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 /// Whether `address` lies on a server [`trust`] was told of.
 pub(crate) fn is_own(address: &str) -> bool {
     Url::parse(address).is_ok_and(|url| is_trusted(&origin(&url)))
@@ -144,10 +166,13 @@ pub fn is_web(address: &str) -> bool {
 }
 
 /// Whether a picture address another listener sent may be used at all. It has to be a short https
-/// one that names neither a private address nor a server of this listener's own.
+/// one that names neither a private address nor a server of this listener's own, except for the
+/// pictures [`share`] opened there.
 pub fn accepts(address: &str) -> bool {
     address.len() <= LONGEST
-        && Url::parse(address).is_ok_and(|url| url.scheme() == "https" && is_foreign(&url))
+        && Url::parse(address).is_ok_and(|url| {
+            url.scheme() == "https" && check(&url).is_ok() && (!is_own(address) || is_shared(&url))
+        })
 }
 
 /// Whether an app that loads pictures through its system may follow a redirect from the picture at
@@ -522,6 +547,23 @@ mod tests {
             "https://music.example.net/rest/deletePlaylist?id=1",
             "/cover.png",
             "",
+        ] {
+            assert!(!accepts(shut), "{shut}");
+        }
+    }
+
+    #[test]
+    fn another_listener_names_only_shared_pictures_on_an_own_server() {
+        trust("https://account.example.net");
+        share("https://account.example.net/api/faces/");
+        assert!(accepts("https://account.example.net/api/faces/00ff12ab"));
+        for shut in [
+            "http://account.example.net/api/faces/00ff12ab",
+            "https://account.example.net/api/faces/",
+            "https://account.example.net/api/faces/../session",
+            "https://account.example.net/api/faces/00ff/12ab",
+            "https://account.example.net/api/faces/00ff?id=1",
+            "https://account.example.net/api/session",
         ] {
             assert!(!accepts(shut), "{shut}");
         }
