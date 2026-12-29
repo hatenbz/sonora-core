@@ -14,7 +14,7 @@ use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag};
 use music::{
     Album, ArtistRef, Credit, ItemId, LOCAL_ALBUM_PREFIX, LOCAL_ARTIST_PREFIX, LOCAL_TRACK_PREFIX,
-    MusicBrainzRelease, ReleaseType, Track, TrackId, TrackMeta,
+    MusicBrainzRelease, ReleaseType, Track, TrackId, TrackMeta, UNKNOWN_ARTIST,
 };
 use serde::{Deserialize, Serialize};
 use symphonia::core::codecs::CodecParameters;
@@ -651,7 +651,7 @@ pub fn track_from_file(
         .or_else(|| fallback.as_ref().and_then(|fb| fb.artist.clone()))
         .or_else(|| artist_hint.map(str::to_owned))
         .or(inferred_artist)
-        .unwrap_or_else(|| "Unknown Artist".to_owned());
+        .unwrap_or_else(|| UNKNOWN_ARTIST.to_owned());
     let track_artist_refs = artist_refs(&artist, artist_names);
 
     let album_artist_names = one_or_many(tag, Field::AlbumArtist);

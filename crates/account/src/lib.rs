@@ -12,13 +12,14 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use archive::history::{Favorite, Store};
+use archive::history::Store;
 use music::cover::is_public;
-use music::{ArtistRef, Isrc, ItemId, Track, TrackId, credentials, picture, tls};
+use music::{ArtistRef, Isrc, ItemId, Track, TrackId, UNKNOWN_ARTIST, credentials, picture, tls};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use wire::{Artist, AskCode, Enter, Entered, Synced};
 
+pub use archive::history::Favorite;
 pub use browser::Browser;
 pub use live::{News, follow, take};
 pub use now::{GAP, Now, Told, pass_on};
@@ -344,32 +345,27 @@ pub async fn sync(member: &Member, store: &Store) -> Result<bool> {
     }
 }
 
-/// A favorite song as the account is told of it, or `None` for something that is no song.
+/// A favorite song as the account is told of it, or `None` for something that is no song or a file
+/// without tags.
 pub fn favorite(track: &Track) -> Option<Favorite> {
-    let id = track.id.as_ref().filter(|id| !id.is_station())?;
+    track.id.as_ref().filter(|id| !id.is_station())?;
     let artist = match track.artist_refs.first() {
         Some(artist) => artist.name.clone(),
         None => track.artists.to_string(),
     };
-    (!artist.trim().is_empty() && !track.name.trim().is_empty()).then(|| Favorite {
-        id: id.to_string(),
+    let named = !artist.trim().is_empty() && artist != UNKNOWN_ARTIST;
+    (named && !track.name.trim().is_empty()).then(|| Favorite {
         artist,
         title: track.name.clone(),
         at: track.added_at.map(|at| at.saturating_mul(1_000)),
     })
 }
 
-/// Tells the account how `favorites`, every favorite song of the provider's account `scope`, differ
-/// from what it was told before. The first time that is all of them. What cannot be sent is found
-/// again the next time.
-pub async fn love(
-    member: &Member,
-    store: &Store,
-    scope: &str,
-    favorites: Vec<Favorite>,
-) -> Result<()> {
-    let (reader, own) = (store.clone(), scope.to_owned());
-    let untold = tokio::task::spawn_blocking(move || reader.untold(&own, &favorites))
+/// Tells the account of the songs in `favorites` it has not heard of and of the likes
+/// [`Store::unloved`] noted. What cannot be sent is found again the next time.
+pub async fn love(member: &Member, store: &Store, favorites: Vec<Favorite>) -> Result<()> {
+    let reader = store.clone();
+    let untold = tokio::task::spawn_blocking(move || reader.untold(&favorites))
         .await
         .context("the read stopped")??;
     for part in untold {
@@ -377,8 +373,8 @@ pub async fn love(
             request.json(&part.asked)
         })
         .await?;
-        let (writer, own) = (store.clone(), scope.to_owned());
-        tokio::task::spawn_blocking(move || writer.told(&own, &part))
+        let writer = store.clone();
+        tokio::task::spawn_blocking(move || writer.told(&part))
             .await
             .context("the write stopped")??;
     }

@@ -5405,6 +5405,7 @@ version = "0.55.1"
 dependencies = [
  "serde",
  "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]

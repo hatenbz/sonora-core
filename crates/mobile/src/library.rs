@@ -483,6 +483,19 @@ impl Libraries {
             .collect()
     }
 
+    /// The song `id` as the favorites of `slug` list it.
+    fn favorite_song(&self, slug: &str, id: &TrackId) -> Option<Track> {
+        let shelves = self.shelves.lock().unwrap_or_else(PoisonError::into_inner);
+        let shelf = shelves.get(slug)?.clone();
+        drop(shelves);
+        let rows = shelf.held();
+        let songs = &rows.favorites().songs;
+        songs
+            .iter()
+            .find(|song| song.id.as_ref() == Some(id))
+            .cloned()
+    }
+
     /// Says that `shelf` has something new to show.
     fn changed(&self, shelf: &Shelf) {
         shelf.step.send_modify(|step| *step += 1);
@@ -1700,7 +1713,7 @@ impl Sonora {
         liked: bool,
     ) -> Result<(), CoreError> {
         let (accounts, library, signed) = self.reader(&provider).await?;
-        let downloads = self.downloads.clone();
+        let (downloads, following) = (self.downloads.clone(), self.following.clone());
         self.run(async move {
             signed.api.set_track_saved(&id, liked).await?;
             downloads.touched(&provider);
@@ -1709,13 +1722,19 @@ impl Sonora {
                 added_at: Some(now()),
                 ..track
             });
+            let track_id = TrackId::from(id.as_str());
+            let unliked = (!liked)
+                .then(|| {
+                    library
+                        .favorite_song(&provider, &track_id)
+                        .or_else(|| track.clone())
+                })
+                .flatten();
             if !liked || track.is_some() {
-                library.like(
-                    &provider,
-                    &signed,
-                    &TrackId::from(id.as_str()),
-                    track.filter(|_| liked),
-                );
+                library.like(&provider, &signed, &track_id, track.filter(|_| liked));
+            }
+            if let Some(track) = unliked {
+                following.unloved(&track, &library);
             }
             Ok(())
         })

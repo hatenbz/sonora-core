@@ -375,12 +375,8 @@ impl Following {
     }
 
     /// Tells the account of the favorite songs of every service as they change, and of all of them after
-    /// a sign-in. `scope` says whose they are. What could not be sent goes out with a later change.
-    pub async fn pass_on_favorites(
-        &self,
-        library: &Libraries,
-        scope: impl Fn(&str) -> Option<String>,
-    ) {
+    /// a sign-in. What could not be sent goes out with a later change.
+    pub async fn pass_on_favorites(&self, library: &Libraries) {
         let (mut changes, mut members) = (library.changes(), self.members.subscribe());
         let mut told: HashMap<String, Arc<Vec<music::Track>>> = HashMap::new();
         let mut failed = false;
@@ -399,34 +395,37 @@ impl Following {
             // a like taken back at once is not worth telling of
             tokio::time::sleep(LOVES_SETTLE).await;
             changes.borrow_and_update();
-            failed = false;
             let Some(member) = self.member() else {
                 continue;
             };
-            for (slug, songs) in library.confirmed_favorites() {
-                let Some(scope) = scope(&slug) else {
-                    continue;
-                };
-                if told
-                    .get(&scope)
-                    .is_some_and(|told| Arc::ptr_eq(told, &songs))
-                {
-                    continue;
-                }
-                let favorites = songs.iter().filter_map(account::favorite).collect();
-                match account::love(&member, self.history.store(), &scope, favorites).await {
-                    Ok(()) => {
-                        told.insert(scope, songs);
-                    }
-                    Err(error) => {
-                        log::warn!("account: cannot send the favorites of {slug}: {error:#}");
-                        failed = true;
-                    }
-                }
-                if !self.holds(&member) {
-                    break;
-                }
+            let mut news = library.confirmed_favorites();
+            news.retain(|(slug, songs)| {
+                !(told.get(slug)).is_some_and(|told| Arc::ptr_eq(told, songs))
+            });
+            let favorites = (news.iter())
+                .flat_map(|(_, songs)| songs.iter().filter_map(account::favorite))
+                .collect();
+            // also without news, since a like may have been taken back
+            let sent = account::love(&member, self.history.store(), favorites).await;
+            failed = sent.is_err();
+            match sent {
+                Ok(()) => told.extend(news),
+                Err(error) => log::warn!("account: cannot send the favorites: {error:#}"),
             }
+        }
+    }
+
+    /// Notes that the listener took back the like of `song`, for the account to hear with the next word
+    /// of the favorites.
+    pub fn unloved(&self, song: &music::Track, library: &Libraries) {
+        let Some(song) = account::favorite(song) else {
+            return;
+        };
+        let left: Vec<_> = (library.confirmed_favorites().iter())
+            .flat_map(|(_, songs)| songs.iter().filter_map(account::favorite))
+            .collect();
+        if let Err(error) = self.history.store().unloved(&song, &left) {
+            log::warn!("account: cannot note a like that was taken back: {error:#}");
         }
     }
 

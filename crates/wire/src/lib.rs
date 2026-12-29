@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod work;
+
 /// How far apart two plays of one song on two devices may lie and still be one play heard about
 /// twice, in milliseconds.
 pub const SAME_PLAY_MS: i64 = 5 * 60 * 1_000;

@@ -61,12 +61,10 @@ const SCHEMA: &str = "
         UNIQUE (kind, provider, track_id, played_at)
     );
     CREATE TABLE IF NOT EXISTS account_loves (
-        scope TEXT NOT NULL,
-        track_id TEXT NOT NULL,
+        work TEXT PRIMARY KEY,
         artist TEXT NOT NULL,
         title TEXT NOT NULL,
-        gone_at INTEGER,
-        PRIMARY KEY (scope, track_id)
+        gone_at INTEGER
     ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS forgotten_plays (
         scope TEXT NOT NULL,
