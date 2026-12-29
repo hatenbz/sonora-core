@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use music::answer::Bounded as _;
-use music::{escape, picture};
+use music::escape;
 use percent_encoding::percent_decode_str;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -172,7 +172,7 @@ impl Browser {
         .json_within()
         .await
         .context("cannot read the sign-in")?;
-        picture::trust(&self.server);
+        crate::trust(&self.server);
         Ok(Member {
             server: self.server.clone(),
             token,

@@ -11,7 +11,7 @@ use crate::{Member, signed};
 impl Member {
     /// The address of the picture `face` names in what the account tells of a friend.
     pub fn face(&self, face: &str) -> String {
-        format!("{}/api/faces/{face}", self.server)
+        format!("{}{face}", crate::faces(&self.server))
     }
 
     /// The address of the page of the listener called `name`, which only shows for a public profile.

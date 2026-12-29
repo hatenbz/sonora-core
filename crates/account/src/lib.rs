@@ -71,8 +71,7 @@ impl Member {
 
     /// The address of the listener's picture, when they have one.
     pub fn picture(&self) -> Option<String> {
-        let face = self.face.as_ref()?;
-        Some(format!("{}/api/faces/{face}", self.server))
+        Some(self.face(self.face.as_deref()?))
     }
 }
 
@@ -216,8 +215,20 @@ pub fn restore() -> Option<Member> {
     let member: Member = serde_json::from_slice(&body)
         .inspect_err(|error| log::warn!("account: cannot read the sign-in: {error}"))
         .ok()?;
-    picture::trust(&member.server);
+    trust(&member.server);
     Some(member)
+}
+
+/// The address the pictures of the accounts on `server` lie under.
+fn faces(server: &str) -> String {
+    format!("{server}/api/faces/")
+}
+
+/// Lets pictures load from `server`, and lets other listeners name the picture of their account
+/// there.
+fn trust(server: &str) {
+    picture::trust(server);
+    picture::share(&faces(server));
 }
 
 /// Forgets the sign-in of this device.
