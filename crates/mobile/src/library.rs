@@ -345,6 +345,16 @@ impl Rows {
         }
     }
 
+    /// The favorite songs, once the provider listed all of them since the launch.
+    fn confirmed(&self) -> Option<&Arc<Vec<Track>>> {
+        let part = LibraryPart::Songs;
+        let whole = !self.awaited.contains(&part)
+            && !self.stale.contains(&part)
+            && !self.starring.contains(&part)
+            && !self.unread(part);
+        whole.then(|| &self.favorites().songs)
+    }
+
     /// Plays the likes made during a load over what the load brought.
     fn reapply_edits(&mut self) {
         let undated = self.arrival;
@@ -430,6 +440,8 @@ impl Shelf {
 pub(crate) struct Libraries {
     snapshots: Snapshots,
     shelves: Mutex<HashMap<String, Arc<Shelf>>>,
+    /// Goes up with every change of any library.
+    step: watch::Sender<u64>,
     listener: Mutex<Option<Arc<dyn LibraryListener>>>,
 }
 
@@ -447,6 +459,7 @@ impl Libraries {
         Self {
             snapshots: Snapshots::new(cache, covers),
             shelves: Mutex::default(),
+            step: watch::Sender::default(),
             listener: Mutex::default(),
         }
     }
@@ -455,9 +468,25 @@ impl Libraries {
         *self.listener.lock().unwrap_or_else(PoisonError::into_inner) = Some(listener);
     }
 
+    /// Hears of every change of a library.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.step.subscribe()
+    }
+
+    /// The favorite songs of every account whose service listed all of them since the launch.
+    pub fn confirmed_favorites(&self) -> Vec<(String, Arc<Vec<Track>>)> {
+        let shelves = self.shelves.lock().unwrap_or_else(PoisonError::into_inner);
+        shelves
+            .values()
+            .filter(|shelf| shelf.signed().is_some())
+            .filter_map(|shelf| Some((shelf.slug.clone(), shelf.held().confirmed()?.clone())))
+            .collect()
+    }
+
     /// Says that `shelf` has something new to show.
     fn changed(&self, shelf: &Shelf) {
         shelf.step.send_modify(|step| *step += 1);
+        self.step.send_modify(|step| *step += 1);
         let listener = self
             .listener
             .lock()

@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use archive::history::Store;
+use archive::history::{Favorite, Store};
 use music::cover::is_public;
 use music::{ArtistRef, Isrc, ItemId, Track, TrackId, credentials, picture, tls};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
@@ -342,6 +342,47 @@ pub async fn sync(member: &Member, store: &Store) -> Result<bool> {
             return Ok(changed);
         }
     }
+}
+
+/// A favorite song as the account is told of it, or `None` for something that is no song.
+pub fn favorite(track: &Track) -> Option<Favorite> {
+    let id = track.id.as_ref().filter(|id| !id.is_station())?;
+    let artist = match track.artist_refs.first() {
+        Some(artist) => artist.name.clone(),
+        None => track.artists.to_string(),
+    };
+    (!artist.trim().is_empty() && !track.name.trim().is_empty()).then(|| Favorite {
+        id: id.to_string(),
+        artist,
+        title: track.name.clone(),
+        at: track.added_at.map(|at| at.saturating_mul(1_000)),
+    })
+}
+
+/// Tells the account how `favorites`, every favorite song of the provider's account `scope`, differ
+/// from what it was told before. The first time that is all of them. What cannot be sent is found
+/// again the next time.
+pub async fn love(
+    member: &Member,
+    store: &Store,
+    scope: &str,
+    favorites: Vec<Favorite>,
+) -> Result<()> {
+    let (reader, own) = (store.clone(), scope.to_owned());
+    let untold = tokio::task::spawn_blocking(move || reader.untold(&own, &favorites))
+        .await
+        .context("the read stopped")??;
+    for part in untold {
+        signed(member, Method::POST, "/api/loves", |request| {
+            request.json(&part.asked)
+        })
+        .await?;
+        let (writer, own) = (store.clone(), scope.to_owned());
+        tokio::task::spawn_blocking(move || writer.told(&own, &part))
+            .await
+            .context("the write stopped")??;
+    }
+    Ok(())
 }
 
 /// Sends a request in the listener's name.

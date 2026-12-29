@@ -172,6 +172,29 @@ pub struct Synced {
     pub history: History,
 }
 
+/// A favorite song by its names, which mean the same song on every service.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mark {
+    pub artist: String,
+    pub title: String,
+    /// When it became a favorite or stopped being one, in milliseconds since the epoch, where that is
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
+}
+
+/// `POST /api/loves`: which songs became favorites and which stopped being ones, at most
+/// [`MOST_CHANGES`] together. The removals apply first. Sending the same changes twice does no harm.
+/// The server forwards the ones made after the sign-in to the other services of the listener.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Loves {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<Mark>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<Mark>,
+}
+
 /// `POST /api/playing`: what the device plays right now. `song` is `None` once it stops.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Playing {

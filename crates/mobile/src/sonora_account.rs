@@ -2,6 +2,7 @@
 //! phone in with a mailed code, keeps the history here and the one the account holds the same and
 //! tells the account what plays. How the server is spoken to is the desktop's own crate.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,7 @@ use anyhow::{Context as _, Result};
 use tokio::sync::{Notify, watch};
 
 use crate::history::History;
+use crate::library::Libraries;
 use crate::models::Track;
 use crate::player::{Command, Playback};
 use crate::{CoreError, Sonora};
@@ -18,6 +20,10 @@ use crate::{CoreError, Sonora};
 const SETTLE: Duration = Duration::from_millis(300);
 /// How long a sync that failed waits for another try, unless something asks for one before.
 const AGAIN: Duration = Duration::from_secs(60);
+/// How long a change of the favorites waits for the ones that follow it.
+const LOVES_SETTLE: Duration = Duration::from_secs(10);
+/// How long favorites that could not be sent wait for another try, unless something changes before.
+const LOVES_AGAIN: Duration = Duration::from_secs(10 * 60);
 
 /// The Sonora account the phone is signed in to.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -366,6 +372,62 @@ impl Following {
     /// Passes on what plays for as long as the core runs.
     pub async fn pass_on(&self) {
         account::pass_on(self.news.subscribe(), || self.member()).await;
+    }
+
+    /// Tells the account of the favorite songs of every service as they change, and of all of them after
+    /// a sign-in. `scope` says whose they are. What could not be sent goes out with a later change.
+    pub async fn pass_on_favorites(
+        &self,
+        library: &Libraries,
+        scope: impl Fn(&str) -> Option<String>,
+    ) {
+        let (mut changes, mut members) = (library.changes(), self.members.subscribe());
+        let mut told: HashMap<String, Arc<Vec<music::Track>>> = HashMap::new();
+        let mut failed = false;
+        loop {
+            let changed = tokio::select! {
+                changed = changes.changed() => changed,
+                changed = members.changed() => {
+                    told.clear();
+                    changed
+                }
+                () = tokio::time::sleep(LOVES_AGAIN), if failed => Ok(()),
+            };
+            if changed.is_err() {
+                return;
+            }
+            // a like taken back at once is not worth telling of
+            tokio::time::sleep(LOVES_SETTLE).await;
+            changes.borrow_and_update();
+            failed = false;
+            let Some(member) = self.member() else {
+                continue;
+            };
+            for (slug, songs) in library.confirmed_favorites() {
+                let Some(scope) = scope(&slug) else {
+                    continue;
+                };
+                if told
+                    .get(&scope)
+                    .is_some_and(|told| Arc::ptr_eq(told, &songs))
+                {
+                    continue;
+                }
+                let favorites = songs.iter().filter_map(account::favorite).collect();
+                match account::love(&member, self.history.store(), &scope, favorites).await {
+                    Ok(()) => {
+                        told.insert(scope, songs);
+                    }
+                    Err(error) => {
+                        log::warn!("account: cannot send the favorites of {slug}: {error:#}");
+                        failed = true;
+                    }
+                }
+                if !self.holds(&member) {
+                    break;
+                }
+            }
+        }
     }
 
     /// Signs in with a mailed code. Everything the history here holds goes to the account.

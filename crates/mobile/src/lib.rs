@@ -370,6 +370,13 @@ impl Sonora {
         runtime.spawn(async move {
             guard::lasting("the word of other devices", || listening.listen()).await;
         });
+        let (loving, library, whose) = (following.clone(), pages.library.clone(), accounts.clone());
+        runtime.spawn(async move {
+            guard::lasting("the word of the favorites", || {
+                loving.pass_on_favorites(&library, |slug| whose.scope(slug))
+            })
+            .await;
+        });
         let teller = following.clone();
         let player = player::start(
             runtime.handle(),

@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehav
 use sha2::{Digest as _, Sha256};
 use wire::{Artist, History, MOST_CHANGES, Play, PlayKey, SAME_PLAY_MS, Song, Sync, Synced};
 
-use super::{KNOWN_COVER, LOCAL, Store};
+use super::{KNOWN_COVER, LOCAL, Store, loves};
 
 /// The scope of the plays made on other devices.
 pub const ELSEWHERE: &str = "sonora";
@@ -90,6 +90,7 @@ impl Store {
                 )
             })
             .context("cannot note the plays for the account")?;
+        loves::forget(&transaction)?;
         transaction.commit().context("cannot follow the account")
     }
 
@@ -102,6 +103,7 @@ impl Store {
             .execute("DELETE FROM flags WHERE key = ?", [SINCE])
             .and_then(|_| transaction.execute("DELETE FROM account_changes", []))
             .context("cannot stop following the account")?;
+        loves::forget(&transaction)?;
         for table in ["plays", "forgotten_plays", "play_horizons"] {
             transaction
                 .execute(&format!("DELETE FROM {table} WHERE scope = ?"), [ELSEWHERE])
@@ -337,7 +339,7 @@ fn since(connection: &Connection) -> Result<Option<i64>> {
         .context("cannot read whether an account is followed")
 }
 
-fn begin(connection: &mut Connection) -> Result<Transaction<'_>> {
+pub(super) fn begin(connection: &mut Connection) -> Result<Transaction<'_>> {
     connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .context("cannot start a change to the listening history")
