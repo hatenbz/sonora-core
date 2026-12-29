@@ -96,6 +96,8 @@ pub enum Shifting {
     Skip,
     /// Starts a track playing, so its play state stands over the reported one.
     Play,
+    /// Changes what comes after the track and leaves everything else alone.
+    Edit,
 }
 
 impl Shift {
@@ -103,6 +105,17 @@ impl Shift {
     /// start. Otherwise the device has to have measured, after the ask, a position between the
     /// asked one and where the asked clock has run to, so a seek it carried out late still counts.
     pub fn landed(&self, reported: &Snapshot) -> bool {
+        if self.kind == Shifting::Edit {
+            // a report names only the first songs, and it knows an added one by a uid of its own
+            let moved_on = current_id(reported) != current_id(&self.state);
+            let ids = |state: &Snapshot| -> Vec<String> {
+                state.upcoming.iter().map(|row| row.id.clone()).collect()
+            };
+            let (there, asked, before) = (ids(reported), ids(&self.state), ids(&self.reported));
+            // a report from before the edit can begin with the same songs
+            let edited = there != before && there.iter().zip(&asked).all(|(a, b)| a == b);
+            return moved_on || edited;
+        }
         if current_id(reported) != current_id(&self.state) {
             return false;
         }
@@ -120,10 +133,16 @@ impl Shift {
 
     /// The report with the asked track, queue and position drawn over it.
     pub fn over(&self, reported: &Arc<Snapshot>) -> Arc<Snapshot> {
+        if self.kind == Shifting::Edit {
+            return Arc::new(Snapshot {
+                upcoming: self.state.upcoming.clone(),
+                ..(**reported).clone()
+            });
+        }
         Arc::new(Snapshot {
             playing: match self.kind {
                 Shifting::Play => self.state.playing,
-                Shifting::Seek | Shifting::Skip => reported.playing,
+                Shifting::Seek | Shifting::Skip | Shifting::Edit => reported.playing,
             },
             volume: reported.volume,
             shuffle: reported.shuffle,
@@ -190,12 +209,14 @@ pub async fn person(features: &Features, id: String) -> Option<(String, Arc<Cont
 /// Reads in what a start names: the collection if it has one the track is in, otherwise the
 /// track and the tracks that follow it. `features` are the provider's, which pick where a
 /// collection's radio comes from. A handover reads only its current song beyond what is known,
-/// so it plays at once, and says whether songs are missing for `Devices::fill` to read.
+/// so it plays at once, and says whether songs are missing for `Devices::fill` to read. `songs` are those of
+/// the listener's library when the app holds them all, which spares reading them for [`Collection::Saved`].
 pub async fn load(
     client: Arc<dyn MusicApi>,
     features: Features,
     start: Start,
     mut known: HashMap<String, Track>,
+    songs: Option<Arc<Vec<Track>>>,
 ) -> Result<Loaded> {
     let Start {
         state: start,
@@ -212,7 +233,17 @@ pub async fn load(
                 client.playlist_tracks(id).await?,
                 Some(Origin::playlist(ItemId::provider(id.as_str()))),
             ),
-            Some(Collection::Saved) => (client.saved_tracks().await?, Some(Origin::saved())),
+            Some(Collection::Saved) => {
+                let playing = start.track.as_ref().map(|row| row.id.as_str());
+                let holds = |songs: &Arc<Vec<Track>>| {
+                    songs.iter().any(|track| track.provider_id() == playing)
+                };
+                let tracks = match songs.filter(holds) {
+                    Some(songs) => Arc::unwrap_or_clone(songs),
+                    None => client.saved_tracks().await?,
+                };
+                (tracks, Some(Origin::saved()))
+            }
             // a radio that was refused elsewhere plays here: its seed, then what the station brings
             Some(Collection::Radio(id)) => {
                 let mut tracks = match features.get::<dyn Radio>() {
@@ -455,4 +486,37 @@ pub fn jumped(state: &Snapshot, row: &QueuedTrack, forward: bool) -> Option<Snap
     jump.index = None;
     jump.playing = true;
     Some(seeked(&jump, Duration::ZERO))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queue(ids: &[&str]) -> Arc<Snapshot> {
+        let row = |id: &&str| QueuedTrack::new((*id).to_owned(), false);
+        Arc::new(Snapshot {
+            upcoming: ids.iter().map(row).collect(),
+            ..Snapshot::default()
+        })
+    }
+
+    #[test]
+    fn a_report_from_before_an_edit_does_not_confirm_it() {
+        let before = queue(&["a", "b"]);
+        for (asked, confirmed) in [
+            (queue(&[]), queue(&[])),
+            (queue(&["a"]), queue(&["a"])),
+            (queue(&["a", "b", "c"]), queue(&["a", "b", "c"])),
+        ] {
+            let shift = Shift {
+                state: asked,
+                reported: before.clone(),
+                new_track: false,
+                kind: Shifting::Edit,
+                asked: SystemTime::now(),
+            };
+            assert!(!shift.landed(&before));
+            assert!(shift.landed(&confirmed));
+        }
+    }
 }

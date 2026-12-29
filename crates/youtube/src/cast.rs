@@ -754,6 +754,7 @@ fn report(shared: &Shared) {
 fn device(cast: &Cast) -> Device {
     Device {
         id: cast.found.id.clone(),
+        unit: None,
         name: cast.found.name.clone(),
         kind: cast.found.kind,
         volume: cast.reported.volume.unwrap_or(1.),

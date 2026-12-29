@@ -3,9 +3,10 @@
 //! until every app and the server know it.
 //!
 //! The account is the listener's own. Nothing here names the accounts they have with the services
-//! they play from.
+//! they play from. Where their devices have to compare those accounts, they tell each other digests.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 pub mod work;
 
@@ -220,6 +221,10 @@ pub struct Playing {
     /// The volume in percent, on a device that lets others change it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<u8>,
+    /// What else the apps tell each other of the player. The server passes it on unread, so it can grow
+    /// without the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
 }
 
 /// What follows the song a device plays.
@@ -240,6 +245,9 @@ pub struct Device {
     /// What it says it is with `GET /api/live?kind=`, which is `computer` or `phone`.
     #[serde(default)]
     pub kind: String,
+    /// What it told of itself with `PUT /api/live`, which the server passes on unread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<Value>,
 }
 
 /// `POST /api/playing/order`: has the connected device `to` do something. It hears the order as an
@@ -295,24 +303,37 @@ pub enum Order {
         /// [`Playing::began`] of a play that goes on there.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         began: Option<i64>,
+        /// The whole player as it should go on there, for an app that reads more than `songs`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<Value>,
     },
     Queue {
         songs: Vec<Song>,
         spot: Spot,
+        /// The place among the songs after the current one, for an app that reads more than `spot`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gap: Option<usize>,
     },
     Jump {
         place: usize,
         track: String,
+        /// The occurrence in the queue there, which also finds a song played before. It wins over `place`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uid: Option<String>,
     },
     Remove {
         place: usize,
         track: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uid: Option<String>,
     },
     /// Moves the song at `from` into the gap before the song at `gap`.
     Move {
         from: usize,
         gap: usize,
         track: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uid: Option<String>,
     },
     Clear,
     /// Something a newer app asks for.
@@ -349,6 +370,9 @@ pub struct Elsewhere {
     /// The volume in percent, on a device that lets others change it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<u8>,
+    /// [`Playing::details`] of that device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
 }
 
 #[cfg(test)]

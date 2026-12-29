@@ -1,13 +1,17 @@
 //! The open connection to the account, over which it tells at once what other devices do.
 
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use reqwest::Method;
 use tokio::sync::Notify;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, sleep, timeout};
 use wire::{Device, Elsewhere, Order, Ordered};
 
+use crate::connect::About;
 use crate::{Member, PATIENCE, Refusal, signed};
 
 /// How long the server may stay silent before the connection counts as broken. It sends something
@@ -120,11 +124,67 @@ async fn listen(member: &Member, kind: &str, mut tell: impl FnMut(News)) -> Resu
     }
 }
 
+/// Passes `orders` on one after another, each to the device it names, until the sender is gone. Of the steps
+/// of a slider only the last one goes out when they pile up. `failed` hears of a device that an order did not
+/// reach.
+pub async fn pass_orders(
+    mut orders: UnboundedReceiver<(i64, Order)>,
+    member: impl Fn() -> Option<Arc<Member>>,
+    mut failed: impl FnMut(i64),
+) {
+    let mut waiting = VecDeque::new();
+    loop {
+        if waiting.is_empty() {
+            match orders.recv().await {
+                Some(asked) => waiting.push_back(asked),
+                None => return,
+            }
+        }
+        while let Ok(asked) = orders.try_recv() {
+            waiting.push_back(asked);
+        }
+        let Some((to, asked)) = waiting.pop_front() else {
+            continue;
+        };
+        if waiting
+            .front()
+            .is_some_and(|(next, later)| *next == to && replaces(later, &asked))
+        {
+            continue;
+        }
+        let Some(member) = member() else {
+            continue;
+        };
+        if let Err(error) = order(&member, to, asked).await {
+            log::warn!("account: cannot reach the other device: {error:#}");
+            failed(to);
+        }
+    }
+}
+
+/// Whether nothing of `before` is left to do once `later` is done.
+fn replaces(later: &Order, before: &Order) -> bool {
+    matches!(
+        (later, before),
+        (Order::Volume { .. }, Order::Volume { .. }) | (Order::Seek { .. }, Order::Seek { .. })
+    )
+}
+
 /// Has the device `to` do something. It fails when that device is not connected any more.
 pub async fn order(member: &Member, to: i64, order: Order) -> Result<()> {
     let ordered = Ordered { to, order };
     signed(member, Method::POST, "/api/playing/order", |request| {
         request.json(&ordered)
+    })
+    .await?;
+    Ok(())
+}
+
+/// Tells the listener's other devices about this one, which has to be connected. The account forgets it with
+/// the connection.
+pub async fn introduce(member: &Member, about: &About) -> Result<()> {
+    signed(member, Method::PUT, "/api/live", |request| {
+        request.json(about)
     })
     .await?;
     Ok(())
