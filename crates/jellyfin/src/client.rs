@@ -184,6 +184,16 @@ impl Query {
     }
 }
 
+/// The client a sign-in is made with. It stays on the server the listener named, since a redirect
+/// would otherwise take the password along.
+pub(crate) fn signing_in() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .referer(false)
+        .redirect(music::link::same_host())
+        .build()
+        .context("cannot build the jellyfin sign-in client")
+}
+
 /// Signs in with a username and password by `POST /Users/AuthenticateByName`, and answers what
 /// the account is to be kept as. A refused password says so plainly, apart from an unreachable
 /// server, so the sign-in page can tell the two apart.
@@ -194,7 +204,7 @@ pub async fn authenticate(
     device: &str,
     device_id: &str,
 ) -> Result<Credentials> {
-    let response = reqwest::Client::new()
+    let response = signing_in()?
         .post(format!("{server}/Users/AuthenticateByName"))
         .header(AUTHORIZATION, auth::header(device, device_id, None))
         .json(&serde_json::json!({ "Username": username, "Pw": password }))
@@ -231,10 +241,12 @@ pub(crate) fn account(
     ) else {
         anyhow::bail!("the jellyfin sign-in answered without a user id or access token");
     };
+    let mut username = user.name.unwrap_or_else(|| username.to_owned());
+    fitted::name(&mut username);
     Ok(Credentials {
         server: server.to_owned(),
         user_id,
-        username: user.name.unwrap_or_else(|| username.to_owned()),
+        username,
         token,
         device_id: device_id.to_owned(),
         server_name: None,
@@ -254,11 +266,9 @@ pub async fn server_name(server: &str) -> Option<String> {
         .json_within()
         .await
         .ok()?;
-    answer["ServerName"]
-        .as_str()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
+    let mut name = answer["ServerName"].as_str()?.trim().to_owned();
+    fitted::name(&mut name);
+    Some(name).filter(|name| !name.is_empty())
 }
 
 impl JellyfinClient {
@@ -854,7 +864,8 @@ impl MusicApi for JellyfinClient {
             .get("/Users/Me", &Query::default())
             .await
             .context("cannot reach the jellyfin account")?;
-        let name = user.name.unwrap_or_else(|| self.username.clone());
+        let mut name = user.name.unwrap_or_else(|| self.username.clone());
+        fitted::name(&mut name);
         let avatar = self
             .covers
             .avatar(&self.user_id, user.primary_image_tag.as_deref());
@@ -1945,6 +1956,31 @@ mod tests {
         );
         assert!(seen[0].authorization.contains("DeviceId=\"sonora-1\""));
         assert!(!seen[0].authorization.contains("Token="));
+    }
+
+    #[tokio::test]
+    async fn the_password_stays_on_the_server_asked() {
+        crypto();
+        let elsewhere = Mock::start(|_| (200, "{}".to_owned())).await;
+        let target = elsewhere.base.replace("127.0.0.1", "localhost");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                read(&mut socket).await;
+                let answer = format!(
+                    "HTTP/1.1 307 X\r\nlocation: {target}/\r\ncontent-length: 0\r\n\
+                     connection: close\r\n\r\n"
+                );
+                socket.write_all(answer.as_bytes()).await.ok();
+            }
+        });
+
+        authenticate(&base, "liam", "hunter2", "desk", "sonora-1")
+            .await
+            .unwrap_err();
+
+        assert!(elsewhere.seen().is_empty());
     }
 
     #[tokio::test]

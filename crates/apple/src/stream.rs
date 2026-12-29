@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use music::answer::Bounded as _;
 use music::cenc::Media;
 use music::hls::attributes;
 use music::vault::{Recording, Shelf};
@@ -350,7 +351,7 @@ pub async fn resolve(
         .context("cannot reach apple web playback")?;
     let status = response.status();
     let answered: serde_json::Value = response
-        .json()
+        .json_within()
         .await
         .with_context(|| format!("cannot read the web playback answer (http {status})"))?;
     if !status.is_success() {
@@ -512,9 +513,8 @@ async fn read_playlist(http: &reqwest::Client, url: &str) -> Result<String> {
         bail!("the media playlist is implausibly long");
     }
     let text = response
-        .text()
+        .text_within()
         .await
-        .map_err(reqwest::Error::without_url)
         .context("cannot read the media playlist")?;
     match text.len() > TEXT_CEILING {
         true => bail!("the media playlist is implausibly long"),
@@ -608,7 +608,7 @@ async fn license(
         .context("cannot reach the apple license endpoint")?;
     let status = response.status();
     let answered: serde_json::Value = response
-        .json()
+        .json_within()
         .await
         .with_context(|| format!("cannot read the license answer (http {status})"))?;
     if !status.is_success() {
@@ -640,15 +640,18 @@ async fn license(
 }
 
 /// Keeps the same headers on a resumed request. Byte offsets must refer to the file itself,
-/// including on the first request, which carries no Range header.
+/// including on the first request, which carries no Range header. The account token goes along
+/// only to a server that is Apple's.
 async fn open_asset(http: &reqwest::Client, url: &str, user_token: &str) -> Result<Resuming> {
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(AGENT));
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    let mut token =
-        HeaderValue::from_str(user_token).context("cannot send the apple user token")?;
-    token.set_sensitive(true);
-    headers.insert("x-apple-music-user-token", token);
+    if reqwest::Url::parse(url).is_ok_and(|url| auth::trusted(&url)) {
+        let mut token =
+            HeaderValue::from_str(user_token).context("cannot send the apple user token")?;
+        token.set_sensitive(true);
+        headers.insert("x-apple-music-user-token", token);
+    }
     let address = Address::new(NAME, http.clone(), url.to_owned()).headers(headers);
     Resuming::open(address).await
 }
@@ -703,7 +706,6 @@ mod tests {
                     assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
                 }
                 let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
-                assert!(request.contains("x-apple-music-user-token: test\r\n"));
                 assert!(request.contains("accept-encoding: identity\r\n"));
                 assert_eq!(request.contains("range: bytes=4-\r\n"), body == "efgh");
                 let response = format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n{body}");
@@ -812,5 +814,30 @@ audio.mp4
             serde_json::json!({ "assets": [{ "metadata": { "durationInMillis": 12_000 } }] });
         assert_eq!(duration(&song), Some(Duration::from_secs(12)));
         assert_eq!(duration(&serde_json::json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn the_account_token_stays_with_apple() {
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/asset", listener.local_addr().unwrap());
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\na")
+                .await
+                .unwrap();
+            String::from_utf8(request).unwrap().to_ascii_lowercase()
+        };
+        let http = reqwest::Client::new();
+        let (request, opened) = tokio::join!(server, open_asset(&http, &url, "test"));
+        opened.unwrap();
+        assert!(!request.contains("x-apple-music-user-token"));
     }
 }
