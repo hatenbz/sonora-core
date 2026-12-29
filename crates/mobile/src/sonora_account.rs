@@ -97,6 +97,9 @@ pub(crate) struct Following {
     state: Mutex<State>,
     /// Asks for a sync at once.
     due: Notify,
+    /// Has the account told of a like that was taken back. Set at the start as well, since the last
+    /// run may have ended before it was.
+    unliked: Notify,
     /// Has a connection that broke opened again at once.
     hurry: Notify,
     /// What the account should show as playing and since when. Only the newest news matters.
@@ -135,6 +138,11 @@ impl Following {
                 sync: HistorySync::Syncing,
             }),
             due: Notify::new(),
+            unliked: {
+                let unliked = Notify::new();
+                unliked.notify_one();
+                unliked
+            },
             hurry: Notify::new(),
             news: watch::Sender::new((Now::Over, Instant::now())),
             front: watch::Sender::new(false),
@@ -426,6 +434,7 @@ impl Following {
                     told.clear();
                     changed
                 }
+                () = self.unliked.notified() => Ok(()),
                 () = tokio::time::sleep(LOVES_AGAIN), if failed => Ok(()),
             };
             if changed.is_err() {
@@ -466,6 +475,7 @@ impl Following {
         if let Err(error) = self.history.store().unloved(&song, &left) {
             log::warn!("account: cannot note a like that was taken back: {error:#}");
         }
+        self.unliked.notify_one();
     }
 
     /// Signs in with a mailed code. Everything the history here holds goes to the account.
