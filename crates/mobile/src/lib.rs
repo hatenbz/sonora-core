@@ -370,6 +370,13 @@ impl Sonora {
         runtime.spawn(async move {
             guard::lasting("the word of other devices", || listening.listen()).await;
         });
+        let (loving, library) = (following.clone(), pages.library.clone());
+        runtime.spawn(async move {
+            guard::lasting("the word of the favorites", || {
+                loving.pass_on_favorites(&library)
+            })
+            .await;
+        });
         let (orders, incoming) = tokio::sync::mpsc::unbounded_channel();
         let (sending, incoming) = (following.clone(), tokio::sync::Mutex::new(incoming));
         runtime.spawn(async move {

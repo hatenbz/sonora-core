@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result, bail};
 use reqwest::Method;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use wire::{Device, Elsewhere, Order, Ordered};
 
 use crate::connect::About;
@@ -21,6 +21,9 @@ const SILENCE: Duration = Duration::from_secs(50);
 const SOON: Duration = Duration::from_secs(1);
 /// The longest wait before a try, which is also how often a server without open connections is asked.
 const EVERY: Duration = Duration::from_secs(60);
+/// How long a connection has to last before the next one is opened soon again. One that ends at once
+/// would otherwise be opened every second, with a sync each time.
+const LASTING: Duration = Duration::from_secs(10);
 /// A connection may stay open for as long as it likes.
 const FOREVER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// The longest event that is read, in bytes.
@@ -50,9 +53,9 @@ pub enum News {
 pub async fn follow(member: &Member, kind: &str, hurry: &Notify, mut tell: impl FnMut(News)) {
     let mut wait = SOON;
     loop {
-        let mut opened = false;
+        let mut opened = None;
         let ended = listen(member, kind, |news| {
-            opened = true;
+            opened.get_or_insert_with(Instant::now);
             tell(news);
         })
         .await;
@@ -61,7 +64,8 @@ pub async fn follow(member: &Member, kind: &str, hurry: &Notify, mut tell: impl 
             Err(error) => log::debug!("account: the connection ended: {error:#}"),
             Ok(()) => {}
         }
-        wait = match opened {
+        let lasted = opened.is_some_and(|since: Instant| since.elapsed() >= LASTING);
+        wait = match lasted {
             true => SOON,
             false => {
                 // a short gap goes unnoticed, and a longer one leaves nothing to rely on
