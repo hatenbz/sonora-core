@@ -39,9 +39,6 @@ const SERVICES: [&str; 10] = [
     "ytimg.com",
 ];
 
-/// Sonora's own cover server, which forgets an uploaded cover after three hours.
-const UPLOADS: &str = "covers.sonorahq.org";
-
 /// Whether `cover` lies with a music service. Any other address can tell where the listener's own
 /// server is, or the listener themselves, so it never leaves the device for the Sonora account.
 pub fn is_public(cover: &str) -> bool {
@@ -51,12 +48,6 @@ pub fn is_public(cover: &str) -> bool {
                 .is_some_and(|before| before.is_empty() || before.ends_with('.'))
         })
     })
-}
-
-/// Whether `cover` was uploaded to Sonora's cover server. It is gone after three hours, so no list
-/// keeps it.
-pub fn is_upload(cover: &str) -> bool {
-    host(cover) == Some(UPLOADS)
 }
 
 /// The host of an https address. One with a port, a sign-in or any other sign that a url could read
@@ -217,7 +208,5 @@ mod tests {
         ] {
             assert!(!is_public(cover), "{cover}");
         }
-        let upload = "https://covers.sonorahq.org/1.jpg";
-        assert!(is_upload(upload) && !is_public(upload));
     }
 }

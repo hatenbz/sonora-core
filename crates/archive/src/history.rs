@@ -10,7 +10,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use logic::history::LOCAL_LIMIT;
-use music::cover::is_upload;
 use music::cover::signed::{Covers, blank};
 use music::{ArtistRef, ItemId, Plays, Track, TrackId};
 use rusqlite::types::Value;
@@ -223,7 +222,6 @@ impl Store {
         let cover = track
             .cover
             .as_deref()
-            .filter(|cover| !is_upload(cover))
             .map(|cover| self.covers.bare(provider, cover));
         let added = connection
             .prepare_cached(&format!(
@@ -797,12 +795,12 @@ mod tests {
     }
 
     #[test]
-    fn an_uploaded_cover_gives_way_to_the_one_the_log_knows() {
+    fn a_play_without_a_cover_takes_the_one_the_log_knows() {
         let folder = tempfile::tempdir().unwrap();
         let database = Database::at(folder.path().join("state.sqlite"));
         let store = Store::new(database, Arc::new(Covers::in_memory()));
-        let uploaded = Track {
-            cover: Some("https://covers.sonorahq.org/1.jpg".into()),
+        let bare = Track {
+            cover: None,
             ..song()
         };
         let covers = || {
@@ -814,7 +812,7 @@ mod tests {
             rows.collect::<rusqlite::Result<Vec<Option<String>>>>()
                 .unwrap()
         };
-        for (track, at) in [(&uploaded, 1), (&song(), 2), (&uploaded, 3)] {
+        for (track, at) in [(&bare, 1), (&song(), 2), (&bare, 3)] {
             store
                 .save(SCOPE, "subsonic", track, at * 10_000_000)
                 .unwrap();
