@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params, 
 use storage::Database;
 use wire::SAME_PLAY_MS;
 
-use account::{Change, following, hear, note};
+use account::{Change, following, hear, note, unhear};
 
 pub use account::{ELSEWHERE, Outgoing};
 
@@ -274,7 +274,7 @@ impl Store {
                 params![scope, LOCAL_LIMIT as i64],
             )
             .context("cannot trim removed plays")?;
-        Ok(())
+        unhear(&connection)
     }
 
     /// Runs one edit and says how it went.
@@ -439,6 +439,7 @@ impl Store {
                 params![scope, until],
             )
             .context("cannot note when the history was cleared")?;
+        unhear(&transaction)?;
         transaction
             .commit()
             .context("cannot clear listening history")
@@ -889,6 +890,112 @@ mod tests {
             desk.leave().unwrap();
             assert!(names(&desk, Some("tidal")).is_empty());
             assert!(desk.outgoing().unwrap().is_none());
+        }
+
+        #[test]
+        fn a_play_of_another_device_names_nothing_on_this_one() {
+            use wire::{Play, Song};
+
+            let (_folder, store) = device();
+            store.join().unwrap();
+            let play = |id: &str, cover: &str, at: i64| Play {
+                at,
+                song: Song {
+                    provider: "local".into(),
+                    track: id.into(),
+                    name: id.into(),
+                    cover: Some(cover.into()),
+                    duration_ms: u64::MAX,
+                    ..Song::default()
+                },
+                ..Play::default()
+            };
+            let told = History {
+                plays: vec![
+                    play("local:/home/ada/Song.flac", "https://a.example/1", HOUR),
+                    play("station:http://192.168.0.1/", "https://a.example/1", HOUR),
+                    play("1", "file:///dev/zero", HOUR),
+                    play("2", "https://a.example/1", 2 * HOUR),
+                ],
+                ..History::default()
+            };
+            assert!(exchange(&store, told).1);
+            let shown = store.load("spotify:ada", Some("local")).unwrap();
+            let shown: Vec<_> = shown
+                .iter()
+                .map(|track| (&*track.name, track.cover.as_deref(), track.duration))
+                .collect();
+            let long = music::LONGEST_TRACK;
+            assert_eq!(
+                shown,
+                [("2", Some("https://a.example/1"), long), ("1", None, long)]
+            );
+        }
+
+        #[test]
+        fn an_answer_of_the_last_account_stays_out_of_the_next_ones_log() {
+            let (_phone_folder, phone) = device();
+            phone.join().unwrap();
+            phone.save("tidal:ada", "tidal", &track("5"), HOUR).unwrap();
+            let (history, _) = exchange(&phone, History::default());
+            let answer = Synced {
+                seq: 9,
+                more: false,
+                history,
+            };
+
+            let (_folder, desk) = device();
+            desk.join().unwrap();
+            let sent = desk.outgoing().unwrap().unwrap();
+            desk.leave().unwrap();
+            assert!(!desk.take_in(&sent, &answer).unwrap());
+            desk.join().unwrap();
+            assert!(!desk.take_in(&sent, &answer).unwrap());
+            assert!(names(&desk, None).is_empty());
+            let next = desk.outgoing().unwrap().unwrap();
+            assert_eq!(next.asked.since, 0);
+            assert_ne!(next.visit, sent.visit);
+            assert!(desk.take_in(&next, &answer).unwrap());
+        }
+
+        #[test]
+        fn how_long_a_play_was_heard_goes_with_it() {
+            let (_folder, store) = device();
+            let heard = || -> i64 {
+                let connection = store.open().unwrap();
+                connection
+                    .query_row("SELECT COUNT(*) FROM heard_plays", [], |row| row.get(0))
+                    .unwrap()
+            };
+            let listen = |id: &str, at: i64| {
+                store.save("tidal:ada", "tidal", &track(id), at).unwrap();
+                let long = Duration::from_secs(150);
+                store
+                    .heard("tidal", &TrackId::from(id), at, long, true)
+                    .unwrap();
+            };
+            store.join().unwrap();
+            listen("1", HOUR);
+            let (told, _) = exchange(&store, History::default());
+            let mut other = told.plays[0].clone();
+            other.song.track = "2".into();
+            other.at = 2 * HOUR;
+            let there = History {
+                plays: vec![other],
+                ..History::default()
+            };
+            assert!(exchange(&store, there).1);
+            assert_eq!(heard(), 2);
+            store.leave().unwrap();
+            assert_eq!(heard(), 1);
+
+            // a removed play may be put back, and then tells as much as before
+            store.remove("tidal:ada", "tidal", "1", None).unwrap();
+            listen("3", 3 * HOUR);
+            listen("4", 4 * HOUR);
+            assert_eq!(heard(), 3);
+            store.wipe("tidal:ada").unwrap();
+            assert_eq!(heard(), 0);
         }
 
         #[test]
