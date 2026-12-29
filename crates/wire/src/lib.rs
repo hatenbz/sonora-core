@@ -449,8 +449,7 @@ pub enum Asked {
     Friends,
     /// They are to answer.
     Asked,
-    /// Nobody goes by the name, or they keep their profile private and were asked all the same. The
-    /// server does not tell which.
+    /// Nobody goes by the name.
     Unknown,
 }
 
