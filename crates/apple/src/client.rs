@@ -2310,6 +2310,10 @@ impl MusicApi for AppleClient {
         }
     }
 
+    async fn similar_artists(&self, artist_id: &str) -> Result<Vec<SavedArtist>> {
+        recommend::similar_artists(self, artist_id).await
+    }
+
     async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
         recommend::artist_catalogue(self, artist_id).await
     }

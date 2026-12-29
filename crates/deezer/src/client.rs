@@ -985,64 +985,6 @@ impl DeezerClient {
         Ok(data)
     }
 
-    /// The releases the artist features on, in Deezer's order. A release listed twice under the
-    /// same title and artists, such as a clean and an explicit edition, is kept once.
-    async fn appears_on(&self, artist_id: &str) -> Result<Vec<Album>> {
-        let releases = self
-            .gw(
-                "album.getDiscography",
-                json!({
-                    "art_id": artist_id,
-                    "discography_mode": "all",
-                    "filter_role_id": [FEATURED_ROLE],
-                    "nb": APPEARANCES,
-                    "nb_songs": 0,
-                    "start": 0,
-                }),
-            )
-            .await
-            .context("cannot load what the artist appears on")?;
-        let mut seen = HashSet::new();
-        Ok(releases["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(wire::album)
-            .filter(|album| seen.insert((album.name.to_lowercase(), album.artists.to_lowercase())))
-            .collect())
-    }
-
-    /// Up to `SUGGESTIONS` artists Deezer lists as related, for the rail's artists tab.
-    async fn similar_artists(&self, artist_id: &str) -> Result<Vec<SavedArtist>> {
-        let page = self
-            .public(&format!(
-                "/artist/{}/related?limit={SUGGESTIONS}",
-                escape::component(artist_id)
-            ))
-            .await
-            .with_context(|| format!("cannot load artists related to {artist_id}"))?;
-        Ok(page
-            .get("data")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|artist| {
-                Some(SavedArtist {
-                    id: ItemId::provider(artist.get("id").and_then(wire::id)?),
-                    name: wire::plain(artist, &["name"])?,
-                    cover: artist
-                        .get("picture_big")
-                        .or_else(|| artist.get("picture_medium"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    added_at: None,
-                })
-            })
-            .take(SUGGESTIONS)
-            .collect())
-    }
-
     /// One page of the web player's own layout, such as `home` or `channels/metal`, as
     /// `page.get` answers it with the cards Sonora draws.
     async fn page(&self, page: &str) -> Result<Value> {
@@ -1369,18 +1311,65 @@ impl MusicApi for DeezerClient {
         })
     }
 
-    /// The releases the artist features on and the artists Deezer lists as related. The overview
-    /// already holds the artist's own albums and top tracks, so those stay as they are.
+    /// Up to `SUGGESTIONS` artists Deezer lists as related, for album and artist pages.
+    async fn similar_artists(&self, artist_id: &str) -> Result<Vec<SavedArtist>> {
+        let page = self
+            .public(&format!(
+                "/artist/{}/related?limit={SUGGESTIONS}",
+                escape::component(artist_id)
+            ))
+            .await
+            .with_context(|| format!("cannot load artists related to {artist_id}"))?;
+        Ok(page
+            .get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|artist| {
+                Some(SavedArtist {
+                    id: ItemId::provider(artist.get("id").and_then(wire::id)?),
+                    name: wire::plain(artist, &["name"])?,
+                    cover: artist
+                        .get("picture_big")
+                        .or_else(|| artist.get("picture_medium"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    added_at: None,
+                })
+            })
+            .take(SUGGESTIONS)
+            .collect())
+    }
+
+    /// The releases the artist features on, in Deezer's order. The overview already holds the
+    /// artist's own albums and top tracks, so those stay as they are. A release listed twice
+    /// under the same title and artists, such as a clean and an explicit edition, is kept once.
     async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
-        let (appears_on, similar) =
-            tokio::join!(self.appears_on(artist_id), self.similar_artists(artist_id));
-        let similar = similar.unwrap_or_else(|error| {
-            log::warn!("deezer: cannot read the artists related to {artist_id}: {error:#}");
-            Vec::new()
-        });
+        let releases = self
+            .gw(
+                "album.getDiscography",
+                json!({
+                    "art_id": artist_id,
+                    "discography_mode": "all",
+                    "filter_role_id": [FEATURED_ROLE],
+                    "nb": APPEARANCES,
+                    "nb_songs": 0,
+                    "start": 0,
+                }),
+            )
+            .await
+            .context("cannot load what the artist appears on")?;
+        let mut seen = HashSet::new();
+        let appears_on = releases["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(wire::album)
+            .filter(|album| seen.insert((album.name.to_lowercase(), album.artists.to_lowercase())))
+            .collect();
         Ok(ArtistCatalogue {
-            appears_on: appears_on?,
-            similar,
+            appears_on,
             ..ArtistCatalogue::default()
         })
     }
@@ -2083,7 +2072,7 @@ impl DeezerClient {
             }
         };
         let appears_on = match appearances {
-            true => self.appears_on(artist_id).await?,
+            true => self.artist_catalogue(artist_id, &[]).await?.appears_on,
             false => Vec::new(),
         };
         let catalogue = ArtistCatalogue {

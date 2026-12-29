@@ -86,30 +86,8 @@ pub async fn artist(session: &Session, artist_id: &str) -> Result<Artist> {
     })
 }
 
-/// Loads the remaining releases after the artist overview appears, and the related artists beside
-/// them. The previews carry releases only, so neither read holds the other up.
+/// Loads the remaining releases after the artist overview appears.
 pub async fn catalogue(
-    session: &Session,
-    artist_id: &str,
-    top_tracks: Vec<Track>,
-    preview: Option<tokio::sync::mpsc::Sender<ArtistCatalogue>>,
-) -> Result<ArtistCatalogue> {
-    let (catalogue, similar) = tokio::join!(
-        releases_catalogue(session, artist_id, top_tracks, preview),
-        similar_artists(session, artist_id),
-    );
-    let similar = similar.unwrap_or_else(|error| {
-        log::warn!("spotify: cannot read the artists related to {artist_id}: {error:#}");
-        Vec::new()
-    });
-    Ok(ArtistCatalogue {
-        similar,
-        ..catalogue?
-    })
-}
-
-/// Loads the remaining releases, handing the first batch of a long discography to `preview`.
-async fn releases_catalogue(
     session: &Session,
     artist_id: &str,
     top_tracks: Vec<Track>,
@@ -144,8 +122,8 @@ async fn releases_catalogue(
     Ok(catalogue_from(&releases, &appearances, &known, top_tracks))
 }
 
-/// The artists Spotify lists as related to this one, hydrated for the rail.
-async fn similar_artists(session: &Session, artist_id: &str) -> Result<Vec<SavedArtist>> {
+/// The artists Spotify lists as related to this one, with their names and portraits.
+pub async fn similar_artists(session: &Session, artist_id: &str) -> Result<Vec<SavedArtist>> {
     let own = format!("{ARTIST_PREFIX}{artist_id}");
     let mut data = collection::extended_batch(
         session,

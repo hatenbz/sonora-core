@@ -21,9 +21,9 @@ use music::fitted;
 use music::order;
 use music::smart::SmartPlaylistUpdate;
 use music::{
-    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef, Codec,
-    CoverSize, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi,
-    Playlist, PlaylistDetail, Plays, RadioSeed, RadioStation, Report, SUGGESTIONS, SavedArtist,
+    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistProfile, ArtistRef, Codec, CoverSize, Genre,
+    GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi, Playlist,
+    PlaylistDetail, Plays, RadioSeed, RadioStation, Report, SUGGESTIONS, SavedArtist,
     SmartPlaylist, SmartRules, StationDraft, Track, Transcode, UserProfile, distinct_covers,
     iso_8601_to_epoch,
 };
@@ -1189,33 +1189,6 @@ impl SubsonicClient {
         Ok((versions, more))
     }
 
-    /// Up to `SUGGESTIONS` artists the server lists as similar, for the rail's artists tab.
-    async fn similar_artists(&self, artist_id: &str) -> Result<Vec<SavedArtist>> {
-        let info = self
-            .client
-            .get_artist_info2(artist_id, Some(SUGGESTIONS as i32), None)
-            .await
-            .map_err(bare)
-            .with_context(|| format!("cannot load artists similar to {artist_id}"))?;
-        Ok(info
-            .similar_artist
-            .into_iter()
-            .filter(|artist| !artist.name.is_empty())
-            .map(|artist| SavedArtist {
-                cover: self.artist_cover(
-                    artist.cover_art.as_deref(),
-                    artist.artist_image_url.as_deref(),
-                    &artist.id,
-                    COVER,
-                ),
-                id: ItemId::provider(artist.id.clone()),
-                name: artist.name.clone(),
-                added_at: None,
-            })
-            .take(SUGGESTIONS)
-            .collect())
-    }
-
     /// A few albums each from the first similar artists, every one once, skipping the page's own
     /// album and anything outside the chosen library. This is the cross-artist half of the rail.
     /// One artist failing only shortens the rail, and an unreadable library leaves it empty.
@@ -1361,13 +1334,31 @@ impl MusicApi for SubsonicClient {
         })
     }
 
-    /// The artists the server lists as similar; the overview already holds the artist's releases
-    /// and songs.
-    async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
-        Ok(ArtistCatalogue {
-            similar: self.similar_artists(artist_id).await?,
-            ..ArtistCatalogue::default()
-        })
+    /// Up to `SUGGESTIONS` artists the server lists as similar, for album and artist pages.
+    async fn similar_artists(&self, artist_id: &str) -> Result<Vec<SavedArtist>> {
+        let info = self
+            .client
+            .get_artist_info2(artist_id, Some(SUGGESTIONS as i32), None)
+            .await
+            .map_err(bare)
+            .with_context(|| format!("cannot load artists similar to {artist_id}"))?;
+        Ok(info
+            .similar_artist
+            .into_iter()
+            .filter(|artist| !artist.name.is_empty())
+            .map(|artist| SavedArtist {
+                cover: self.artist_cover(
+                    artist.cover_art.as_deref(),
+                    artist.artist_image_url.as_deref(),
+                    &artist.id,
+                    COVER,
+                ),
+                id: ItemId::provider(artist.id.clone()),
+                name: artist.name.clone(),
+                added_at: None,
+            })
+            .take(SUGGESTIONS)
+            .collect())
     }
 
     /// Keeps top songs first, then album tracks newest first because Subsonic has no further

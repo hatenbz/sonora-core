@@ -746,25 +746,6 @@ impl JellyfinClient {
             .collect())
     }
 
-    /// The artists the server finds similar, from shared genres and tags. Artists with no songs
-    /// are left out, since the server also keeps one for every artist folder and stale tag.
-    async fn similar_artists(&self, artist_id: &str) -> Result<Vec<SavedArtist>> {
-        let path = format!("/Artists/{}/Similar", escape::component(artist_id));
-        let query = self
-            .user()
-            .with("Fields", "ItemCounts")
-            .limit(SUGGESTIONS + 4);
-        let found: Items = self.get(&path, &query).await?;
-        Ok(found
-            .items
-            .into_iter()
-            .filter(|item| item.song_count != Some(0))
-            .map(|item| self.covers.artist(item))
-            .filter(|artist| !wire::is_various(&artist.name))
-            .take(SUGGESTIONS)
-            .collect())
-    }
-
     /// The albums the server finds similar to one album.
     async fn similar_albums(&self, album_id: &str) -> Result<Vec<Album>> {
         let path = format!("/Items/{}/Similar", escape::component(album_id));
@@ -901,13 +882,30 @@ impl MusicApi for JellyfinClient {
         })
     }
 
-    /// The albums the artist only guests on, apart from the ones credited to them, and the artists
-    /// the server lists as similar.
+    /// The artists the server finds similar, from shared genres and tags. Artists with no songs
+    /// are left out, since the server also keeps one for every artist folder and stale tag.
+    async fn similar_artists(&self, artist_id: &str) -> Result<Vec<SavedArtist>> {
+        let path = format!("/Artists/{}/Similar", escape::component(artist_id));
+        let query = self
+            .user()
+            .with("Fields", "ItemCounts")
+            .limit(SUGGESTIONS + 4);
+        let found: Items = self.get(&path, &query).await?;
+        Ok(found
+            .items
+            .into_iter()
+            .filter(|item| item.song_count != Some(0))
+            .map(|item| self.covers.artist(item))
+            .filter(|artist| !wire::is_various(&artist.name))
+            .take(SUGGESTIONS)
+            .collect())
+    }
+
+    /// The albums the artist only guests on, apart from the ones credited to them.
     async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
-        let (own, guest, similar) = tokio::join!(
+        let (own, guest) = tokio::join!(
             self.albums_by("AlbumArtistIds", artist_id),
             self.albums_by("ContributingArtistIds", artist_id),
-            self.similar_artists(artist_id),
         );
         let own = own?;
         let mine: HashSet<ItemId> = own.iter().map(|album| album.id.clone()).collect();
@@ -918,7 +916,6 @@ impl MusicApi for JellyfinClient {
             .collect();
         Ok(ArtistCatalogue {
             appears_on,
-            similar: similar.unwrap_or_default(),
             ..ArtistCatalogue::default()
         })
     }

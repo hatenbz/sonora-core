@@ -649,21 +649,6 @@ impl PlexClient {
         Ok((versions, more))
     }
 
-    /// Artists the server lists as similar, when it has analysed the library.
-    async fn similar_artists(&self, artist_id: &str) -> Result<Vec<SavedArtist>> {
-        Ok(self
-            .items(
-                &format!("/library/metadata/{}/similar", escape::component(artist_id)),
-                &[("count", SIMILAR_ARTISTS)],
-            )
-            .await?
-            .into_iter()
-            .filter(|item| !item.title.is_empty() && !item.rating_key.is_empty())
-            .map(|item| self.artist_card(item))
-            .take(SUGGESTIONS)
-            .collect())
-    }
-
     async fn random_tracks(&self, count: &str) -> Result<Vec<Track>> {
         Ok(self
             .items(
@@ -921,17 +906,27 @@ impl MusicApi for PlexClient {
         })
     }
 
-    /// The artists Plex lists as similar to this one; the overview already holds their releases
-    /// and songs.
-    async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
-        let similar = self
-            .similar_artists(artist_id)
-            .await
-            .with_context(|| format!("cannot load artists similar to {artist_id}"))?;
-        Ok(ArtistCatalogue {
-            similar,
-            ..ArtistCatalogue::default()
-        })
+    /// Artists the server lists as similar, when it has analysed the library.
+    async fn similar_artists(&self, artist_id: &str) -> Result<Vec<SavedArtist>> {
+        Ok(self
+            .items(
+                &format!("/library/metadata/{}/similar", escape::component(artist_id)),
+                &[("count", SIMILAR_ARTISTS)],
+            )
+            .await?
+            .into_iter()
+            .filter(|item| !item.title.is_empty() && !item.rating_key.is_empty())
+            .map(|item| self.artist_card(item))
+            .take(SUGGESTIONS)
+            .collect())
+    }
+
+    async fn artist_catalogue(
+        &self,
+        _artist_id: &str,
+        _known: &[Track],
+    ) -> Result<ArtistCatalogue> {
+        Ok(ArtistCatalogue::default())
     }
 
     /// Every song of the artist's releases in `ARTIST_ORDER`, so it begins with the popular ones the
