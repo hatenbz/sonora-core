@@ -47,7 +47,8 @@ impl music::Player for FakeEngine {
     fn load(&self, id: &TrackId, at: Duration, seamless: bool) -> Result<()> {
         assert!(!id.to_string().starts_with(BROKEN), "broken on purpose");
         let how = if seamless { "segue" } else { "load" };
-        self.note(match at.as_millis() {
+        // the clock is a real one, and a song plays for a few milliseconds during a test
+        self.note(match at.as_millis() / 100 * 100 {
             0 => format!("{how} {id}"),
             at => format!("{how} {id} @{at}"),
         });
@@ -1639,10 +1640,7 @@ async fn a_lost_network_holds_the_song_until_it_is_back() {
     assert_eq!(*rig.told.problems.lock().unwrap(), [Problem::Offline]);
     rig.offline.store(false, Ordering::Relaxed);
     rig.probed().await;
-    // the song may have played for a few milliseconds before the network went
-    let calls = rig.calls();
-    assert_eq!(rig.current(), "a");
-    assert_eq!(calls.split(" @").next(), Some("load a"));
+    assert_eq!((rig.current(), rig.calls()), ("a".into(), "load a".into()));
 }
 
 #[tokio::test]
