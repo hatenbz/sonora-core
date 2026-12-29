@@ -4,10 +4,11 @@
 //! `account_changes` until the server has it.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use music::cover::is_public;
-use music::{ArtistRef, ItemId, TrackId};
+use music::{ArtistRef, ItemId, TrackId, picture};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 use sha2::{Digest as _, Sha256};
 use wire::{Artist, History, MOST_CHANGES, Play, PlayKey, SAME_PLAY_MS, Song, Sync, Synced};
@@ -19,6 +20,8 @@ pub const ELSEWHERE: &str = "sonora";
 /// The flag that holds how far the log has followed the account. It is there while the listener is
 /// signed in.
 const SINCE: &str = "account-since";
+/// The flag that counts the sign-ins, so what one account answers never lands in the log of the next.
+const VISIT: &str = "account-visit";
 
 /// What the server has not been told yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +57,8 @@ pub struct Outgoing {
     pub asked: Sync,
     /// The last note `asked` tells of.
     upto: i64,
+    /// The sign-in it was read under. What is read under another one belongs to another account.
+    pub visit: i64,
     /// Whether more notes wait behind it.
     pub more: bool,
 }
@@ -81,6 +86,13 @@ impl Store {
             )
             .context("cannot follow the account")?;
         transaction
+            .execute(
+                "INSERT INTO flags (key, value) VALUES (?, 1)
+                 ON CONFLICT (key) DO UPDATE SET value = value + 1",
+                [VISIT],
+            )
+            .context("cannot count the sign-in")?;
+        transaction
             .execute("DELETE FROM account_changes", [])
             .and_then(|_| {
                 transaction.execute(
@@ -107,6 +119,7 @@ impl Store {
                 .execute(&format!("DELETE FROM {table} WHERE scope = ?"), [ELSEWHERE])
                 .context("cannot drop the plays of other devices")?;
         }
+        unhear(&transaction)?;
         transaction
             .commit()
             .context("cannot stop following the account")
@@ -121,6 +134,7 @@ impl Store {
         let Some(since) = since(&transaction)? else {
             return Ok(None);
         };
+        let visit = flag(&transaction, VISIT)?.unwrap_or_default();
         let notes: Vec<(i64, String, String, String, i64)> = transaction
             .prepare_cached(
                 "SELECT id, kind, provider, track_id, played_at FROM account_changes
@@ -172,6 +186,7 @@ impl Store {
                 history,
             },
             upto,
+            visit,
             more,
         }))
     }
@@ -181,8 +196,9 @@ impl Store {
     pub fn take_in(&self, sent: &Outgoing, answer: &Synced) -> Result<bool> {
         let mut connection = self.open()?;
         let transaction = begin(&mut connection)?;
-        if since(&transaction)?.is_none() {
-            // signed out while the answer was under way
+        let visit = flag(&transaction, VISIT)?.unwrap_or_default();
+        if since(&transaction)?.is_none() || visit != sent.visit {
+            // signed out while the answer was under way, and maybe in to another account
             return Ok(false);
         }
         transaction
@@ -226,8 +242,12 @@ impl Store {
 
     /// Writes a play of another device into the log, unless the log has it. Returns whether it was
     /// new. One without a cover, which the server never holds for a song of the listener's own server,
-    /// takes the cover the log has for that song.
+    /// takes the cover the log has for that song. No device tells of a file or a station by its address,
+    /// so a play that names one stays out.
     fn learn_play(&self, transaction: &Transaction, play: &Play, key: &PlayKey) -> Result<bool> {
+        if TrackId::from(play.song.track.as_str()).provider().is_none() {
+            return Ok(false);
+        }
         hear(
             transaction,
             &key.provider,
@@ -281,8 +301,8 @@ impl Store {
                     serde_json::to_string(&artists).unwrap_or_default(),
                     song.album,
                     song.album_id,
-                    song.cover,
-                    song.duration_ms as i64,
+                    song.cover.as_deref().filter(|cover| picture::is_web(cover)),
+                    music::length(Duration::from_millis(song.duration_ms)).as_millis() as i64,
                     song.explicit,
                 ])
             })
@@ -331,9 +351,13 @@ pub(super) fn following(connection: &Connection) -> Result<bool> {
 }
 
 fn since(connection: &Connection) -> Result<Option<i64>> {
+    flag(connection, SINCE)
+}
+
+fn flag(connection: &Connection, key: &str) -> Result<Option<i64>> {
     connection
         .prepare_cached("SELECT value FROM flags WHERE key = ?")
-        .and_then(|mut query| query.query_row([SINCE], |row| row.get(0)).optional())
+        .and_then(|mut query| query.query_row([key], |row| row.get(0)).optional())
         .context("cannot read whether an account is followed")
 }
 
@@ -365,6 +389,22 @@ pub(super) fn hear(
             query.execute(params![provider, track_id, played_at, heard_ms, counted])
         })
         .context("cannot keep how long a play was heard")?;
+    Ok(())
+}
+
+/// Forgets how long the plays were heard that are neither in the log nor among the removed ones, which
+/// can be put back.
+pub(super) fn unhear(connection: &Connection) -> Result<()> {
+    connection
+        .execute(
+            "DELETE FROM heard_plays
+             WHERE (provider, track_id, played_at) NOT IN
+                       (SELECT provider, track_id, played_at FROM plays)
+               AND (provider, track_id, played_at) NOT IN
+                       (SELECT provider, track_id, played_at FROM forgotten_plays)",
+            [],
+        )
+        .context("cannot forget how long a play was heard")?;
     Ok(())
 }
 

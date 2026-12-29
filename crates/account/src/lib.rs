@@ -13,8 +13,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use archive::history::Store;
+use music::answer::Bounded as _;
 use music::cover::is_public;
-use music::{ArtistRef, Isrc, ItemId, Track, TrackId, credentials, picture, tls};
+use music::{ArtistRef, Isrc, ItemId, Track, TrackId, credentials, link, picture, tls};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use wire::{AskCode, Enter, Entered, Synced};
@@ -167,7 +168,7 @@ pub async fn enter_as(server: &str, email: &str, code: &str, device: &str) -> Re
         _ => None,
     })
     .await?
-    .json()
+    .json_within()
     .await
     .context("cannot read the sign-in")?;
     Ok(Member {
@@ -183,7 +184,7 @@ pub async fn enter_as(server: &str, email: &str, code: &str, device: &str) -> Re
 pub async fn refresh(member: &Member) -> Result<Member> {
     let profile: Profile = signed(member, Method::GET, "/api/session", |request| request)
         .await?
-        .json()
+        .json_within()
         .await
         .context("cannot read the account")?;
     Ok(Member {
@@ -267,10 +268,13 @@ pub fn song(provider: &str, track: &Track) -> Song {
 }
 
 /// The track that `song` stands for on a device signed in to the same service. It cannot be played
-/// when it is a file of another device.
+/// when it is a file of another device. What the server says may only name a song of a service and a
+/// cover on the web, never a file, a share or a stream for this device to open.
 pub fn track(song: &Song) -> Track {
     let names: Vec<&str> = song.artists.iter().map(|artist| &*artist.name).collect();
-    let id = (!song.track.is_empty()).then(|| TrackId::from(song.track.as_str()));
+    let id = (!song.track.is_empty())
+        .then(|| TrackId::from(song.track.as_str()))
+        .filter(|id| id.provider().is_some());
     Track {
         playable: id.is_some(),
         id,
@@ -287,8 +291,12 @@ pub fn track(song: &Song) -> Track {
             .collect(),
         album: song.album.as_str().into(),
         album_id: song.album_id.as_deref().map(ItemId::read),
-        cover: song.cover.as_deref().map(Into::into),
-        duration: Duration::from_millis(song.duration_ms),
+        cover: song
+            .cover
+            .as_deref()
+            .filter(|cover| picture::is_web(cover))
+            .map(Into::into),
+        duration: music::length(Duration::from_millis(song.duration_ms)),
         explicit: song.explicit,
         ..Track::default()
     }
@@ -315,9 +323,11 @@ async fn playing(member: &Member, playing: &Playing) -> Result<()> {
 }
 
 /// Hands the changes made here to the account and takes in the ones made elsewhere, until both sides
-/// hold the same. Returns whether the history here changed.
+/// hold the same. Returns whether the history here changed. It stops once another account was signed in
+/// to, whose history is not for `member`.
 pub async fn sync(member: &Member, store: &Store) -> Result<bool> {
     let mut changed = false;
+    let mut visit = None;
     loop {
         let reader = store.clone();
         let sent = tokio::task::spawn_blocking(move || reader.outgoing())
@@ -326,13 +336,20 @@ pub async fn sync(member: &Member, store: &Store) -> Result<bool> {
         let Some(sent) = sent else {
             return Ok(changed);
         };
+        if *visit.get_or_insert(sent.visit) != sent.visit {
+            // what the log holds from here on is for the account signed in to since
+            return Ok(changed);
+        }
         let answer: Synced = signed(member, Method::POST, "/api/sync", |request| {
             request.json(&sent.asked)
         })
         .await?
-        .json()
+        .json_within()
         .await
         .context("cannot read what the account holds")?;
+        if answer.more && !sent.more && answer.seq <= sent.asked.since {
+            bail!("the account promises more and tells nothing new");
+        }
         let more = sent.more || answer.more;
         let writer = store.clone();
         changed |= tokio::task::spawn_blocking(move || writer.take_in(&sent, &answer))
@@ -383,6 +400,8 @@ fn http() -> &'static reqwest::Client {
     HTTP.get_or_init(|| {
         tls::preconfigure(reqwest::Client::builder())
             .timeout(PATIENCE)
+            // a code or the history sent on elsewhere would reach a server nobody signed in to
+            .redirect(link::same_host())
             .build()
             .unwrap_or_default()
     })
@@ -394,6 +413,14 @@ fn file() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use music::cover::signed::Covers;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
     use super::*;
 
     #[test]
@@ -410,5 +437,95 @@ mod tests {
         ] {
             assert_eq!(super::address(typed).as_deref(), address, "{typed}");
         }
+    }
+
+    #[test]
+    fn a_song_of_the_account_names_nothing_on_this_device() {
+        let told = |id: &str, cover: &str| {
+            track(&Song {
+                track: id.to_owned(),
+                cover: Some(cover.to_owned()),
+                duration_ms: u64::MAX,
+                ..Song::default()
+            })
+        };
+        for id in [
+            "local:/home/ada/Song.flac",
+            r"local:\\files.example\share\Song.flac",
+            "station:http://192.168.0.1/",
+        ] {
+            let track = told(id, "https://a.example/1.jpg");
+            assert!(track.id.is_none() && !track.playable, "{id}");
+            assert!(track.cover.is_some());
+        }
+        for cover in [
+            "file:///dev/zero",
+            r"file://\\files.example\share\1.png",
+            r"\\files.example\share\1.png",
+            "/home/ada/1.png",
+        ] {
+            let track = told("7", cover);
+            assert_eq!(track.cover, None, "{cover}");
+            assert!(track.id.is_some() && track.playable);
+        }
+        assert_eq!(told("7", "").duration, music::LONGEST_TRACK);
+    }
+
+    /// Answers every request on a port of its own with `answer` and counts them.
+    async fn server(answer: String) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                if stream.read(&mut [0; 4096]).await.unwrap_or_default() == 0 {
+                    continue;
+                }
+                stream.write_all(answer.as_bytes()).await.ok();
+                stream.shutdown().await.ok();
+            }
+        });
+        (address, asked)
+    }
+
+    fn member(server: String) -> Member {
+        Member {
+            server,
+            token: "token".into(),
+            name: "ada".into(),
+            email: String::new(),
+            face: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_code_is_never_sent_on_to_another_host() {
+        let (elsewhere, asked) = server("HTTP/1.1 500 No\r\n\r\n".into()).await;
+        let elsewhere = elsewhere.replace("127.0.0.1", "localhost");
+        let (home, _) = server(format!(
+            "HTTP/1.1 307 Moved\r\nLocation: {elsewhere}/\r\nContent-Length: 0\r\n\r\n"
+        ))
+        .await;
+        assert!(enter_as(&home, "ada@a.example", "1", "desk").await.is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_always_promises_more_is_left() {
+        let folder = tempfile::tempdir().unwrap();
+        let database = storage::Database::at(folder.path().join("state.sqlite"));
+        let store = Store::new(database, Arc::new(Covers::in_memory()));
+        store.join().unwrap();
+        let body = r#"{"seq":0,"more":true,"history":{}}"#;
+        let (home, asked) = server(format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ))
+        .await;
+        let synced = timeout(Duration::from_secs(5), sync(&member(home), &store)).await;
+        assert!(synced.expect("the sync ends").is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 }
