@@ -985,6 +985,33 @@ impl DeezerClient {
         Ok(data)
     }
 
+    /// The releases the artist features on, in Deezer's order. A release listed twice under the
+    /// same title and artists, such as a clean and an explicit edition, is kept once.
+    async fn appears_on(&self, artist_id: &str) -> Result<Vec<Album>> {
+        let releases = self
+            .gw(
+                "album.getDiscography",
+                json!({
+                    "art_id": artist_id,
+                    "discography_mode": "all",
+                    "filter_role_id": [FEATURED_ROLE],
+                    "nb": APPEARANCES,
+                    "nb_songs": 0,
+                    "start": 0,
+                }),
+            )
+            .await
+            .context("cannot load what the artist appears on")?;
+        let mut seen = HashSet::new();
+        Ok(releases["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(wire::album)
+            .filter(|album| seen.insert((album.name.to_lowercase(), album.artists.to_lowercase())))
+            .collect())
+    }
+
     /// Up to `SUGGESTIONS` artists Deezer lists as related, for the rail's artists tab.
     async fn similar_artists(&self, artist_id: &str) -> Result<Vec<SavedArtist>> {
         let page = self
@@ -1342,40 +1369,18 @@ impl MusicApi for DeezerClient {
         })
     }
 
-    /// The releases the artist features on, in Deezer's order, and the artists Deezer lists as
-    /// related. The overview already holds the artist's own albums and top tracks, so those stay
-    /// as they are. A release listed twice under the same title and artists, such as a clean and
-    /// an explicit edition, is kept once.
+    /// The releases the artist features on and the artists Deezer lists as related. The overview
+    /// already holds the artist's own albums and top tracks, so those stay as they are.
     async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
-        let (releases, similar) = tokio::join!(
-            self.gw(
-                "album.getDiscography",
-                json!({
-                    "art_id": artist_id,
-                    "discography_mode": "all",
-                    "filter_role_id": [FEATURED_ROLE],
-                    "nb": APPEARANCES,
-                    "nb_songs": 0,
-                    "start": 0,
-                }),
-            ),
-            self.similar_artists(artist_id),
-        );
-        let releases = releases.context("cannot load what the artist appears on")?;
-        if let Err(error) = &similar {
+        let (appears_on, similar) =
+            tokio::join!(self.appears_on(artist_id), self.similar_artists(artist_id));
+        let similar = similar.unwrap_or_else(|error| {
             log::warn!("deezer: cannot read the artists related to {artist_id}: {error:#}");
-        }
-        let mut seen = HashSet::new();
-        let appears_on = releases["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(wire::album)
-            .filter(|album| seen.insert((album.name.to_lowercase(), album.artists.to_lowercase())))
-            .collect();
+            Vec::new()
+        });
         Ok(ArtistCatalogue {
-            appears_on,
-            similar: similar.unwrap_or_default(),
+            appears_on: appears_on?,
+            similar,
             ..ArtistCatalogue::default()
         })
     }
@@ -2078,7 +2083,7 @@ impl DeezerClient {
             }
         };
         let appears_on = match appearances {
-            true => self.artist_catalogue(artist_id, &[]).await?.appears_on,
+            true => self.appears_on(artist_id).await?,
             false => Vec::new(),
         };
         let catalogue = ArtistCatalogue {
