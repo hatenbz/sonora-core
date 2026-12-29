@@ -115,6 +115,9 @@ pub struct About {
     pub logins: Vec<Login>,
     /// What [`listing`] makes of the ids that a provider's own device network lists it under.
     pub listed: Vec<String>,
+    /// Whether it has no music to go on with that the others were told of. This is so once it was opened anew
+    /// or another device took the music over.
+    pub idle: bool,
 }
 
 impl About {
@@ -161,6 +164,11 @@ impl Companion {
         self.about
             .as_ref()
             .map_or(Access::Granted, |about| about.access(login))
+    }
+
+    /// Whether it can go on with the music it was last said to have.
+    pub fn holds_music(&self) -> bool {
+        self.about.as_ref().is_none_or(|about| !about.idle)
     }
 
     /// Whether it is among the `devices` of the network of the provider of this `kind`, which then lists it
@@ -474,7 +482,7 @@ mod tests {
         assert_eq!(home, same);
         let about = About {
             logins: vec![home],
-            listed: Vec::new(),
+            ..About::default()
         };
         assert_eq!(about.access(&same), Access::Granted);
         assert_eq!(about.access(&other), Access::OtherAccount);
@@ -490,8 +498,8 @@ mod tests {
     #[test]
     fn a_device_told_of_by_the_provider_is_recognized() {
         let about = About {
-            logins: Vec::new(),
             listed: vec![listing("jellyfin", "unit-7")],
+            ..About::default()
         };
         let companion = Companion::new(&Device {
             id: 7,
