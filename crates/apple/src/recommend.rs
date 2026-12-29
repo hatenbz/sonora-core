@@ -84,10 +84,11 @@ struct Releases {
     similar: Vec<SavedArtist>,
 }
 
-/// Every album of one artist, newest first, and its appears-on view, once a library id has been
-/// turned into the catalog's. Uploaded albums from the user's library are merged into the
-/// discography. The artist page itself holds only the first ten releases of each view and one
-/// edition of each album. A discography that cannot be read leaves those on the page.
+/// Every album of one artist, newest first, its appears-on view and the artists Apple lists as
+/// similar, once a library id has been turned into the catalog's. Uploaded albums from the user's
+/// library are merged into the discography. The artist page itself holds only the first ten
+/// releases of each view and one edition of each album. A discography that cannot be read leaves
+/// those on the page.
 pub(crate) async fn artist_catalogue(
     client: &AppleClient,
     artist_id: &str,
@@ -104,7 +105,13 @@ pub(crate) async fn artist_catalogue(
     let path = client.catalog(&format!("/artists/{}", escape::component(&catalog_id)));
     let releases = format!("{path}/albums");
     let (answered, albums, uploaded) = tokio::join!(
-        client.get(&path, &[("views", "appears-on-albums"), ALBUM_ARTISTS]),
+        client.get(
+            &path,
+            &[
+                ("views", "appears-on-albums,similar-artists"),
+                ALBUM_ARTISTS
+            ],
+        ),
         album_pages(client, &releases, None),
         client.uploaded_albums(),
     );
@@ -136,6 +143,11 @@ pub(crate) async fn artist_catalogue(
         appears_on: wire::view(found, "appears-on-albums")
             .iter()
             .filter_map(wire::album)
+            .take(SUGGESTIONS)
+            .collect(),
+        similar: wire::view(found, "similar-artists")
+            .iter()
+            .filter_map(wire::similar_artist)
             .take(SUGGESTIONS)
             .collect(),
         ..Default::default()

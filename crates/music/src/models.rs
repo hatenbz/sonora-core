@@ -1181,6 +1181,8 @@ pub struct ArtistCatalogue {
     pub appears_on: Vec<Album>,
     /// The playlists the artist put together, apart from their releases.
     pub playlists: Vec<Playlist>,
+    /// The artists the provider lists as similar, for the rail beside their releases.
+    pub similar: Vec<SavedArtist>,
 }
 
 impl ArtistCatalogue {
@@ -1189,6 +1191,7 @@ impl ArtistCatalogue {
             && self.top_tracks.is_empty()
             && self.appears_on.is_empty()
             && self.playlists.is_empty()
+            && self.similar.is_empty()
     }
 
     /// The catalogue without the releases that came out before `since`, and whether there were

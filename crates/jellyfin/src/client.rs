@@ -901,11 +901,13 @@ impl MusicApi for JellyfinClient {
         })
     }
 
-    /// The albums the artist only guests on, apart from the ones credited to them.
+    /// The albums the artist only guests on, apart from the ones credited to them, and the artists
+    /// the server lists as similar.
     async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
-        let (own, guest) = tokio::join!(
+        let (own, guest, similar) = tokio::join!(
             self.albums_by("AlbumArtistIds", artist_id),
             self.albums_by("ContributingArtistIds", artist_id),
+            self.similar_artists(artist_id),
         );
         let own = own?;
         let mine: HashSet<ItemId> = own.iter().map(|album| album.id.clone()).collect();
@@ -916,6 +918,7 @@ impl MusicApi for JellyfinClient {
             .collect();
         Ok(ArtistCatalogue {
             appears_on,
+            similar: similar.unwrap_or_default(),
             ..ArtistCatalogue::default()
         })
     }

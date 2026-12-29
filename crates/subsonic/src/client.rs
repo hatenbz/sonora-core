@@ -21,9 +21,9 @@ use music::fitted;
 use music::order;
 use music::smart::SmartPlaylistUpdate;
 use music::{
-    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistProfile, ArtistRef, Codec, CoverSize, Genre,
-    GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi, Playlist,
-    PlaylistDetail, Plays, RadioSeed, RadioStation, Report, SUGGESTIONS, SavedArtist,
+    Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, ArtistRef, Codec,
+    CoverSize, Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, ItemId, MediaKind, MusicApi,
+    Playlist, PlaylistDetail, Plays, RadioSeed, RadioStation, Report, SUGGESTIONS, SavedArtist,
     SmartPlaylist, SmartRules, StationDraft, Track, Transcode, UserProfile, distinct_covers,
     iso_8601_to_epoch,
 };
@@ -1358,6 +1358,15 @@ impl MusicApi for SubsonicClient {
             followers: None,
             top_tracks,
             albums: music::newest_first(albums),
+        })
+    }
+
+    /// The artists the server lists as similar; the overview already holds the artist's releases
+    /// and songs.
+    async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
+        Ok(ArtistCatalogue {
+            similar: self.similar_artists(artist_id).await?,
+            ..ArtistCatalogue::default()
         })
     }
 

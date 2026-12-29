@@ -1342,12 +1342,13 @@ impl MusicApi for DeezerClient {
         })
     }
 
-    /// The releases the artist features on, in Deezer's order. The overview already holds the
-    /// artist's own albums and top tracks, so those stay as they are. A release listed twice
-    /// under the same title and artists, such as a clean and an explicit edition, is kept once.
+    /// The releases the artist features on, in Deezer's order, and the artists Deezer lists as
+    /// related. The overview already holds the artist's own albums and top tracks, so those stay
+    /// as they are. A release listed twice under the same title and artists, such as a clean and
+    /// an explicit edition, is kept once.
     async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
-        let releases = self
-            .gw(
+        let (releases, similar) = tokio::join!(
+            self.gw(
                 "album.getDiscography",
                 json!({
                     "art_id": artist_id,
@@ -1357,9 +1358,13 @@ impl MusicApi for DeezerClient {
                     "nb_songs": 0,
                     "start": 0,
                 }),
-            )
-            .await
-            .context("cannot load what the artist appears on")?;
+            ),
+            self.similar_artists(artist_id),
+        );
+        let releases = releases.context("cannot load what the artist appears on")?;
+        if let Err(error) = &similar {
+            log::warn!("deezer: cannot read the artists related to {artist_id}: {error:#}");
+        }
         let mut seen = HashSet::new();
         let appears_on = releases["data"]
             .as_array()
@@ -1370,6 +1375,7 @@ impl MusicApi for DeezerClient {
             .collect();
         Ok(ArtistCatalogue {
             appears_on,
+            similar: similar.unwrap_or_default(),
             ..ArtistCatalogue::default()
         })
     }

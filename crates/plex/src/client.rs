@@ -921,12 +921,17 @@ impl MusicApi for PlexClient {
         })
     }
 
-    async fn artist_catalogue(
-        &self,
-        _artist_id: &str,
-        _known: &[Track],
-    ) -> Result<ArtistCatalogue> {
-        Ok(ArtistCatalogue::default())
+    /// The artists Plex lists as similar to this one; the overview already holds their releases
+    /// and songs.
+    async fn artist_catalogue(&self, artist_id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
+        let similar = self
+            .similar_artists(artist_id)
+            .await
+            .with_context(|| format!("cannot load artists similar to {artist_id}"))?;
+        Ok(ArtistCatalogue {
+            similar,
+            ..ArtistCatalogue::default()
+        })
     }
 
     /// Every song of the artist's releases in `ARTIST_ORDER`, so it begins with the popular ones the

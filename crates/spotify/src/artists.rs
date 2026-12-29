@@ -93,7 +93,16 @@ pub async fn catalogue(
     top_tracks: Vec<Track>,
     mut preview: Option<tokio::sync::mpsc::Sender<ArtistCatalogue>>,
 ) -> Result<ArtistCatalogue> {
-    let artist = metadata(session, artist_id).await?;
+    let (artist, similar) = tokio::join!(metadata(session, artist_id), async {
+        match similar_artists(session, artist_id).await {
+            Ok(similar) => similar,
+            Err(error) => {
+                log::warn!("spotify: cannot read the artists related to {artist_id}: {error:#}");
+                Vec::new()
+            }
+        }
+    });
+    let artist = artist?;
     let releases = release_uris(&artist);
     let own: HashSet<_> = releases.iter().map(String::as_str).collect();
     let appearances = group_uris(&artist.appears_on_group)
@@ -116,10 +125,50 @@ pub async fn catalogue(
         if uris.len() > albums::ALBUM_BATCH
             && let Some(preview) = preview.take()
         {
-            let _ = preview.try_send(catalogue_from(&releases, &appearances, &known, Vec::new()));
+            let mut catalogue = catalogue_from(&releases, &appearances, &known, Vec::new());
+            catalogue.similar.clone_from(&similar);
+            let _ = preview.try_send(catalogue);
         }
     }
-    Ok(catalogue_from(&releases, &appearances, &known, top_tracks))
+    let mut catalogue = catalogue_from(&releases, &appearances, &known, top_tracks);
+    catalogue.similar = similar;
+    Ok(catalogue)
+}
+
+/// The artists Spotify lists as related to this one, hydrated for the rail.
+async fn similar_artists(session: &Session, artist_id: &str) -> Result<Vec<SavedArtist>> {
+    let own = format!("{ARTIST_PREFIX}{artist_id}");
+    let mut data = collection::extended_batch(
+        session,
+        &[(own.as_str(), &[ExtensionKind::RelatedCreatorsSection][..])],
+    )
+    .await?;
+    let creators: Option<RelatedCreators> =
+        take(&mut data, ExtensionKind::RelatedCreatorsSection, &own);
+    let mut seen = HashSet::from([own]);
+    let uris: Vec<String> = creators
+        .iter()
+        .flat_map(|creators| &creators.sections)
+        .flat_map(|section| &section.entities)
+        .map(|entry| entry.uri.clone())
+        .filter(|uri| uri.starts_with(ARTIST_PREFIX) && seen.insert(uri.clone()))
+        .take(SUGGESTIONS)
+        .collect();
+    if uris.is_empty() {
+        return Ok(Vec::new());
+    }
+    let requests: Vec<_> = uris
+        .iter()
+        .map(|uri| (uri.as_str(), &[ExtensionKind::ArtistV4][..]))
+        .collect();
+    let mut data = collection::extended_batch(session, &requests).await?;
+    Ok(uris
+        .iter()
+        .filter_map(|uri| {
+            let artist: ArtistMessage = take(&mut data, ExtensionKind::ArtistV4, uri)?;
+            artist_card(uri, &artist)
+        })
+        .collect())
 }
 
 /// Reads the feed releases of several artists in one metadata request per round, one answer per
