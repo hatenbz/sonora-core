@@ -108,8 +108,13 @@ impl Shift {
         if self.kind == Shifting::Edit {
             // a report names only the first songs, and it knows an added one by a uid of its own
             let moved_on = current_id(reported) != current_id(&self.state);
-            let mut rows = reported.upcoming.iter().zip(&self.state.upcoming);
-            return moved_on || rows.all(|(there, asked)| there.id == asked.id);
+            let ids = |state: &Snapshot| -> Vec<String> {
+                state.upcoming.iter().map(|row| row.id.clone()).collect()
+            };
+            let (there, asked, before) = (ids(reported), ids(&self.state), ids(&self.reported));
+            // a report from before the edit can begin with the same songs
+            let edited = there != before && there.iter().zip(&asked).all(|(a, b)| a == b);
+            return moved_on || edited;
         }
         if current_id(reported) != current_id(&self.state) {
             return false;
@@ -481,4 +486,37 @@ pub fn jumped(state: &Snapshot, row: &QueuedTrack, forward: bool) -> Option<Snap
     jump.index = None;
     jump.playing = true;
     Some(seeked(&jump, Duration::ZERO))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queue(ids: &[&str]) -> Arc<Snapshot> {
+        let row = |id: &&str| QueuedTrack::new((*id).to_owned(), false);
+        Arc::new(Snapshot {
+            upcoming: ids.iter().map(row).collect(),
+            ..Snapshot::default()
+        })
+    }
+
+    #[test]
+    fn a_report_from_before_an_edit_does_not_confirm_it() {
+        let before = queue(&["a", "b"]);
+        for (asked, confirmed) in [
+            (queue(&[]), queue(&[])),
+            (queue(&["a"]), queue(&["a"])),
+            (queue(&["a", "b", "c"]), queue(&["a", "b", "c"])),
+        ] {
+            let shift = Shift {
+                state: asked,
+                reported: before.clone(),
+                new_track: false,
+                kind: Shifting::Edit,
+                asked: SystemTime::now(),
+            };
+            assert!(!shift.landed(&before));
+            assert!(shift.landed(&confirmed));
+        }
+    }
 }
