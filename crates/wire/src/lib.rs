@@ -70,7 +70,7 @@ pub struct Song {
     pub album: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album_id: Option<String>,
-    /// The address of the cover, without anything in it that signs in to the listener's server.
+    /// The address of the cover with a music service. One from the listener's own server is left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<String>,
     #[serde(default)]

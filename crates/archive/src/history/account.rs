@@ -6,13 +6,13 @@
 use std::collections::HashSet;
 
 use anyhow::{Context as _, Result};
-use music::cover::signed::blank;
+use music::cover::is_public;
 use music::{ArtistRef, ItemId, TrackId};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 use sha2::{Digest as _, Sha256};
 use wire::{Artist, History, MOST_CHANGES, Play, PlayKey, SAME_PLAY_MS, Song, Sync, Synced};
 
-use super::{LOCAL, Store};
+use super::{KNOWN_COVER, LOCAL, Store};
 
 /// The scope of the plays made on other devices.
 pub const ELSEWHERE: &str = "sonora";
@@ -225,7 +225,8 @@ impl Store {
     }
 
     /// Writes a play of another device into the log, unless the log has it. Returns whether it was
-    /// new.
+    /// new. One without a cover, which the server never holds for a song of the listener's own server,
+    /// takes the cover the log has for that song.
     fn learn_play(&self, transaction: &Transaction, play: &Play, key: &PlayKey) -> Result<bool> {
         hear(
             transaction,
@@ -262,12 +263,13 @@ impl Store {
             .map(|artist| artist.name.as_str())
             .collect();
         transaction
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "INSERT OR IGNORE INTO plays (
                     scope, provider, track_id, played_at, name, playable, artists,
                     artist_refs, album, album_id, cover, duration_ms, explicit
-                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)",
-            )
+                ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9,
+                    COALESCE(?10, {KNOWN_COVER}), ?11, ?12)"
+            ))
             .and_then(|mut query| {
                 query.execute(params![
                     scope,
@@ -424,10 +426,7 @@ fn play(connection: &Connection, provider: &str, track_id: &str, at: i64) -> Res
                             artists,
                             album: row.get(3)?,
                             album_id: row.get(4)?,
-                            // a picture in a folder here is of no use anywhere else
-                            cover: cover
-                                .filter(|cover| cover.starts_with("http"))
-                                .map(|cover| blank(&cover)),
+                            cover: cover.filter(|cover| is_public(cover)),
                             duration_ms: row.get::<_, i64>(6)?.max(0) as u64,
                             explicit: row.get(7)?,
                             isrc: None,

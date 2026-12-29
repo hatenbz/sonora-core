@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use logic::history::LOCAL_LIMIT;
+use music::cover::is_upload;
 use music::cover::signed::{Covers, blank};
 use music::{ArtistRef, ItemId, Plays, Track, TrackId};
 use rusqlite::types::Value;
@@ -28,6 +29,10 @@ const COLUMNS: &str = "scope, provider, track_id, played_at, name, playable, art
 const COLUMN_COUNT: usize = 13;
 /// The provider of the listener's own files.
 const LOCAL: &str = "local";
+/// The cover the log last had for the song `?3` of the provider `?2`.
+const KNOWN_COVER: &str = "(SELECT cover FROM plays
+    WHERE provider = ?2 AND track_id = ?3 AND cover IS NOT NULL
+    ORDER BY played_at DESC LIMIT 1)";
 
 /// One `plays` row as stored, column by column, so a removed play goes back exactly as it was.
 pub type Row = Vec<Value>;
@@ -200,7 +205,8 @@ impl Store {
         Ok(kept)
     }
 
-    /// Writes one play into the log, unless it holds that play already, and says whether it did.
+    /// Writes one play into the log, unless it holds that play already, and says whether it did. A
+    /// play without a cover of its own takes the one the log has for that song.
     fn insert(
         &self,
         connection: &Connection,
@@ -217,14 +223,16 @@ impl Store {
         let cover = track
             .cover
             .as_deref()
+            .filter(|cover| !is_upload(cover))
             .map(|cover| self.covers.bare(provider, cover));
         let added = connection
-            .prepare_cached(
+            .prepare_cached(&format!(
                 "INSERT OR IGNORE INTO plays (
                     scope, provider, track_id, played_at, name, playable, artists,
                     artist_refs, album, album_id, cover, duration_ms, explicit
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                    COALESCE(?11, {KNOWN_COVER}), ?12, ?13)"
+            ))
             .and_then(|mut statement| {
                 statement.execute(params![
                     scope,
@@ -789,6 +797,33 @@ mod tests {
     }
 
     #[test]
+    fn an_uploaded_cover_gives_way_to_the_one_the_log_knows() {
+        let folder = tempfile::tempdir().unwrap();
+        let database = Database::at(folder.path().join("state.sqlite"));
+        let store = Store::new(database, Arc::new(Covers::in_memory()));
+        let uploaded = Track {
+            cover: Some("https://covers.sonorahq.org/1.jpg".into()),
+            ..song()
+        };
+        let covers = || {
+            let connection = store.open().unwrap();
+            let mut query = connection
+                .prepare("SELECT cover FROM plays ORDER BY played_at")
+                .unwrap();
+            let rows = query.query_map([], |row| row.get(0)).unwrap();
+            rows.collect::<rusqlite::Result<Vec<Option<String>>>>()
+                .unwrap()
+        };
+        for (track, at) in [(&uploaded, 1), (&song(), 2), (&uploaded, 3)] {
+            store
+                .save(SCOPE, "subsonic", track, at * 10_000_000)
+                .unwrap();
+        }
+        let known = Some(blank(SIGNED));
+        assert_eq!(covers(), [None, known.clone(), known]);
+    }
+
+    #[test]
     fn covers_stored_whole_lose_their_sign_in_on_the_next_launch() {
         let folder = tempfile::tempdir().unwrap();
         let database = Database::at(folder.path().join("state.sqlite"));
@@ -818,7 +853,10 @@ mod tests {
         };
         let plays = [
             ("tidal", played("a", "Syro", Some("https://a.example/1"))),
-            ("spotify", played("b", "Blonde", Some("https://b.example/2"))),
+            (
+                "spotify",
+                played("b", "Blonde", Some("https://b.example/2")),
+            ),
             ("spotify", played("c", "syro", Some("https://b.example/3"))),
             ("spotify", played("d", "Untitled", None)),
             ("tidal", played("e", "Damn", Some("https://a.example/4"))),
@@ -828,7 +866,11 @@ mod tests {
             store.save(provider, provider, track, at).unwrap();
         }
 
-        let all = ["https://a.example/4", "https://b.example/3", "https://b.example/2"];
+        let all = [
+            "https://a.example/4",
+            "https://b.example/3",
+            "https://b.example/2",
+        ];
         assert_eq!(store.covers(9).unwrap(), all);
         assert_eq!(store.covers(2).unwrap(), all[..2]);
     }

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use archive::history::Store;
-use music::cover::signed::blank;
+use music::cover::is_public;
 use music::{ArtistRef, ItemId, Track, TrackId, credentials, picture, tls};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -222,7 +222,7 @@ pub async fn leave(member: &Member) -> Result<()> {
 }
 
 /// A song that plays, as the account is told of it. A file of the listener's own goes without its
-/// path, and a cover without what signs in to a server.
+/// path, and a cover from the listener's own server does not go at all.
 pub fn song(provider: &str, track: &Track) -> Song {
     Song {
         provider: provider.to_owned(),
@@ -253,8 +253,8 @@ pub fn song(provider: &str, track: &Track) -> Song {
         cover: track
             .cover
             .as_deref()
-            .filter(|cover| cover.starts_with("http"))
-            .map(blank),
+            .filter(|cover| is_public(cover))
+            .map(str::to_owned),
         duration_ms: track.duration.as_millis() as u64,
         explicit: track.explicit,
         ..Song::default()
