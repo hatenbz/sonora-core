@@ -2,6 +2,7 @@
 //! phone in with a mailed code, keeps the history here and the one the account holds the same and
 //! tells the account what plays. How the server is spoken to is the desktop's own crate.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{Notify, watch};
 
 use crate::history::History;
+use crate::library::Libraries;
 use crate::player::far::OtherDevice;
 use crate::player::{Command, Playback};
 use crate::{CoreError, Sonora};
@@ -19,6 +21,10 @@ use crate::{CoreError, Sonora};
 const SETTLE: Duration = Duration::from_millis(300);
 /// How long a sync that failed waits for another try, unless something asks for one before.
 const AGAIN: Duration = Duration::from_secs(60);
+/// How long a change of the favorites waits for the ones that follow it.
+const LOVES_SETTLE: Duration = Duration::from_secs(10);
+/// How long favorites that could not be sent wait for another try, unless something changes before.
+const LOVES_AGAIN: Duration = Duration::from_secs(10 * 60);
 
 /// The Sonora account the phone is signed in to.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -91,6 +97,9 @@ pub(crate) struct Following {
     state: Mutex<State>,
     /// Asks for a sync at once.
     due: Notify,
+    /// Has the account told of a like that was taken back. Set at the start as well, since the last
+    /// run may have ended before it was.
+    unliked: Notify,
     /// Has a connection that broke opened again at once.
     hurry: Notify,
     /// What the account should show as playing and since when. Only the newest news matters.
@@ -129,6 +138,11 @@ impl Following {
                 sync: HistorySync::Syncing,
             }),
             due: Notify::new(),
+            unliked: {
+                let unliked = Notify::new();
+                unliked.notify_one();
+                unliked
+            },
             hurry: Notify::new(),
             news: watch::Sender::new((Now::Over, Instant::now())),
             front: watch::Sender::new(false),
@@ -405,6 +419,63 @@ impl Following {
     /// Passes on what plays for as long as the core runs.
     pub async fn pass_on(&self) {
         account::pass_on(self.news.subscribe(), || self.member()).await;
+    }
+
+    /// Tells the account of the favorite songs of every service as they change, and of all of them after
+    /// a sign-in. What could not be sent goes out with a later change.
+    pub async fn pass_on_favorites(&self, library: &Libraries) {
+        let (mut changes, mut members) = (library.changes(), self.members.subscribe());
+        let mut told: HashMap<String, Arc<Vec<music::Track>>> = HashMap::new();
+        let mut failed = false;
+        loop {
+            let changed = tokio::select! {
+                changed = changes.changed() => changed,
+                changed = members.changed() => {
+                    told.clear();
+                    changed
+                }
+                () = self.unliked.notified() => Ok(()),
+                () = tokio::time::sleep(LOVES_AGAIN), if failed => Ok(()),
+            };
+            if changed.is_err() {
+                return;
+            }
+            // a like taken back at once is not worth telling of
+            tokio::time::sleep(LOVES_SETTLE).await;
+            changes.borrow_and_update();
+            let Some(member) = self.member() else {
+                continue;
+            };
+            let mut news = library.confirmed_favorites();
+            news.retain(|(slug, songs)| {
+                !(told.get(slug)).is_some_and(|told| Arc::ptr_eq(told, songs))
+            });
+            let favorites = (news.iter())
+                .flat_map(|(_, songs)| songs.iter().filter_map(account::favorite))
+                .collect();
+            // also without news, since a like may have been taken back
+            let sent = account::love(&member, self.history.store(), favorites).await;
+            failed = sent.is_err();
+            match sent {
+                Ok(()) => told.extend(news),
+                Err(error) => log::warn!("account: cannot send the favorites: {error:#}"),
+            }
+        }
+    }
+
+    /// Notes that the listener took back the like of `song`, for the account to hear with the next word
+    /// of the favorites.
+    pub fn unloved(&self, song: &music::Track, library: &Libraries) {
+        let Some(song) = account::favorite(song) else {
+            return;
+        };
+        let left: Vec<_> = (library.confirmed_favorites().iter())
+            .flat_map(|(_, songs)| songs.iter().filter_map(account::favorite))
+            .collect();
+        if let Err(error) = self.history.store().unloved(&song, &left) {
+            log::warn!("account: cannot note a like that was taken back: {error:#}");
+        }
+        self.unliked.notify_one();
     }
 
     /// Signs in with a mailed code. Everything the history here holds goes to the account.

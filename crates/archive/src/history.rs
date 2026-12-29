@@ -3,6 +3,7 @@
 //! may carry. A listener signed in to a Sonora account has one history across all of those.
 
 mod account;
+mod loves;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Once};
@@ -20,6 +21,7 @@ use wire::SAME_PLAY_MS;
 use account::{Change, following, hear, note, unhear};
 
 pub use account::{ELSEWHERE, Outgoing};
+pub use loves::{Favorite, Untold};
 
 /// Every column of `plays`, in the order a [`Row`] holds them.
 const COLUMNS: &str = "scope, provider, track_id, played_at, name, playable, artists, \

@@ -2939,7 +2939,7 @@ dependencies = [
 [[package]]
 name = "pulseaudio"
 version = "0.3.2"
-source = "git+https://github.com/sonorahq/pulseaudio-rs?rev=76a8baadf81ebe07b3fdef1bf8c67fb243477ca7#76a8baadf81ebe07b3fdef1bf8c67fb243477ca7"
+source = "git+https://github.com/sonorahq/pulseaudio-rs?rev=29560d7b53eeaa3ed38cf96d17091c6393a5d779#29560d7b53eeaa3ed38cf96d17091c6393a5d779"
 dependencies = [
  "bitflags",
  "byteorder",
@@ -3579,6 +3579,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "fastrand",
+ "hyper",
  "jiff",
  "log",
  "md-5",
@@ -5407,6 +5408,7 @@ version = "0.55.1"
 dependencies = [
  "serde",
  "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]
