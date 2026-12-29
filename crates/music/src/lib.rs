@@ -280,6 +280,13 @@ pub trait MusicApi: Send + Sync {
 
     async fn artist(&self, artist_id: &str) -> Result<Artist>;
 
+    /// Up to [`SUGGESTIONS`] artists the provider lists as similar. A page asks for them beside
+    /// `artist_catalogue`, so a slow answer holds no releases back. Empty where the provider has no
+    /// such listing.
+    async fn similar_artists(&self, _artist_id: &str) -> Result<Vec<SavedArtist>> {
+        Ok(Vec::new())
+    }
+
     /// The singles an artist uploaded on their own a page at a time, after the releases
     /// `artist_catalogue` answered, where there are too many to read at once. The page asks for
     /// the next one as the listener nears the end of what it shows. `None` where the catalogue

@@ -794,7 +794,7 @@ dependencies = [
 [[package]]
 name = "cpal"
 version = "0.18.2"
-source = "git+https://github.com/sonorahq/cpal?rev=1be948b02370287ca34d83690c8f3405826de42e#1be948b02370287ca34d83690c8f3405826de42e"
+source = "git+https://github.com/sonorahq/cpal?rev=82285d3098bb826d32c04477ddd8c9169428e334#82285d3098bb826d32c04477ddd8c9169428e334"
 dependencies = [
  "alsa",
  "alsa-sys",
@@ -3920,6 +3920,7 @@ dependencies = [
 name = "soundcloud"
 version = "0.55.1"
 dependencies = [
+ "agent",
  "anyhow",
  "async-trait",
  "base64 0.23.1",
@@ -5477,7 +5478,7 @@ dependencies = [
 [[package]]
 name = "ytmusic"
 version = "0.1.0"
-source = "git+https://github.com/sonorahq/ytmusic-rs?rev=775c3a23de295cce4483429e919ee39c1225e898#775c3a23de295cce4483429e919ee39c1225e898"
+source = "git+https://github.com/sonorahq/ytmusic-rs?rev=24f84c6015e450efdff7d845f287e9dcd312ca89#24f84c6015e450efdff7d845f287e9dcd312ca89"
 dependencies = [
  "anyhow",
  "async-trait",

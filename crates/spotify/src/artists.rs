@@ -122,6 +122,42 @@ pub async fn catalogue(
     Ok(catalogue_from(&releases, &appearances, &known, top_tracks))
 }
 
+/// The artists Spotify lists as related to this one, with their names and portraits.
+pub async fn similar_artists(session: &Session, artist_id: &str) -> Result<Vec<SavedArtist>> {
+    let own = format!("{ARTIST_PREFIX}{artist_id}");
+    let mut data = collection::extended_batch(
+        session,
+        &[(own.as_str(), &[ExtensionKind::RelatedCreatorsSection][..])],
+    )
+    .await?;
+    let creators: Option<RelatedCreators> =
+        take(&mut data, ExtensionKind::RelatedCreatorsSection, &own);
+    let mut seen = HashSet::from([own]);
+    let uris: Vec<String> = creators
+        .iter()
+        .flat_map(|creators| &creators.sections)
+        .flat_map(|section| &section.entities)
+        .map(|entry| entry.uri.clone())
+        .filter(|uri| uri.starts_with(ARTIST_PREFIX) && seen.insert(uri.clone()))
+        .take(SUGGESTIONS)
+        .collect();
+    if uris.is_empty() {
+        return Ok(Vec::new());
+    }
+    let requests: Vec<_> = uris
+        .iter()
+        .map(|uri| (uri.as_str(), &[ExtensionKind::ArtistV4][..]))
+        .collect();
+    let mut data = collection::extended_batch(session, &requests).await?;
+    Ok(uris
+        .iter()
+        .filter_map(|uri| {
+            let artist: ArtistMessage = take(&mut data, ExtensionKind::ArtistV4, uri)?;
+            artist_card(uri, &artist)
+        })
+        .collect())
+}
+
 /// Reads the feed releases of several artists in one metadata request per round, one answer per
 /// id in order. Spotify lists an artist's own albums, singles and compilations newest first but
 /// leaves their dates out of the artist record, so each group is hydrated from its head, `FEED_HEAD`
