@@ -16,7 +16,7 @@ impl Member {
 
     /// The address of the page of the listener called `name`, which only shows for a public profile.
     pub fn page_of(&self, name: &str) -> String {
-        format!("{}/user/{name}", self.server)
+        format!("{}/{name}", self.server)
     }
 }
 
@@ -73,10 +73,15 @@ pub async fn dismiss(member: &Member, name: &str) -> Result<()> {
 }
 
 /// The name in what was typed or pasted to find someone: the name itself, one after an `@`, or the
-/// address of their page.
+/// address of their page, which older servers have below `/user`.
 pub fn named(typed: &str) -> &str {
     let typed = typed.trim();
-    let name = typed.split_once("/user/").map_or(typed, |(_, name)| name);
+    let address = typed
+        .split_once("://")
+        .map_or(typed, |(_, address)| address);
+    let name = address.split_once('/').map_or(typed, |(_, path)| {
+        path.strip_prefix("user/").unwrap_or(path)
+    });
     let name = name.split(['/', '?', '#']).next().unwrap_or_default();
     name.trim_start_matches('@')
 }
@@ -99,12 +104,16 @@ mod tests {
         for typed in [
             " ada ",
             "@ada",
+            "https://sono.rs/ada",
+            "sono.rs/ada/plays?range=week",
+            "http://localhost:8421/ada#top",
             "https://sono.rs/user/ada",
             "sono.rs/user/ada/songs?range=week",
         ] {
             assert_eq!(named(typed), "ada", "{typed}");
         }
         assert_eq!(named("  "), "");
+        assert_eq!(named("https://sono.rs/"), "");
     }
 
     #[test]
