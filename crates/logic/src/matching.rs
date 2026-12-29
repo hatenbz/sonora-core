@@ -125,6 +125,60 @@ pub async fn find(song: &SongRef, here: Here<'_>) -> Result<Option<Hit>> {
     Ok(best(song, found, Proof::Name))
 }
 
+/// Finds `song` on the provider `here` like [`find`], on the release it was shared from when the
+/// provider has it. One recording can be on several releases, so the search is asked too when no
+/// song under the ISRC is on that release. A song from another release is the answer only when
+/// neither has the right one.
+pub async fn find_release(song: &SongRef, here: Here<'_>) -> Result<Option<Hit>> {
+    let mut elsewhere = None;
+    if let (Some(isrc), Some(lookup)) = (&song.isrc, here.isrc) {
+        match lookup.by_isrc(isrc).await {
+            Ok(found) => match best_release(song, found, Proof::Isrc) {
+                Some(hit) if on_release(song, &hit.track) => return Ok(Some(hit)),
+                hit => elsewhere = hit,
+            },
+            Err(error) => log::debug!("matching: cannot look {isrc} up: {error:#}"),
+        }
+    }
+    let found = match here.api.search(&query(song)).await {
+        Ok(found) => found,
+        Err(error) if elsewhere.is_some() => {
+            log::debug!("matching: cannot search for the release: {error:#}");
+            return Ok(elsewhere);
+        }
+        Err(error) => return Err(error),
+    };
+    let named = best_release(song, found, Proof::Name);
+    Ok(match named {
+        Some(hit) if on_release(song, &hit.track) => Some(hit),
+        named => elsewhere.or(named),
+    })
+}
+
+/// Whether `track` is on the release `song` was shared from. A song that names no album fits any
+/// release.
+pub(crate) fn on_release(song: &SongRef, track: &Track) -> bool {
+    let wanted = release(&song.album);
+    wanted.is_empty() || release(&track.album) == wanted
+}
+
+/// The name of an album folded, without the kind of release Apple Music puts after it.
+fn release(album: &str) -> String {
+    let album = album.trim();
+    let name = [" - Single", " - EP"]
+        .iter()
+        .find_map(|kind| album.strip_suffix(kind));
+    fold(name.unwrap_or(album))
+}
+
+/// The best of `found` on the release `song` was shared from, or the best of the others when none
+/// of them is on it.
+fn best_release(song: &SongRef, found: Vec<Track>, proof: Proof) -> Option<Hit> {
+    let (right, others): (Vec<_>, Vec<_>) =
+        found.into_iter().partition(|track| on_release(song, track));
+    best(song, right, proof).or_else(|| best(song, others, proof))
+}
+
 /// The search that finds `song` by name: its main artist and its title without decoration, the
 /// way a person would type it. Decoration such as a featured artist often hides the song.
 fn query(song: &SongRef) -> String {
@@ -545,6 +599,36 @@ mod tests {
     fn on(mut track: Track, album: &str) -> Track {
         track.album = album.into();
         track
+    }
+
+    #[test]
+    fn the_shared_release_wins_over_the_original_one() {
+        let mut wanted = song("Somewhere I Belong", "Linkin Park", 214);
+        wanted.isrc = Isrc::read("USWB11201329");
+        wanted.album = "Meteora 20th Anniversary Edition".into();
+        let cut = |date, album| {
+            let track = track("Somewhere I Belong", "Linkin Park", 214);
+            on(dated(track, date), album)
+        };
+        let original = cut("2003-03-25", "Meteora (Deluxe Edition)");
+        let reissue = cut("2023-04-07", "Meteora (20th Anniversary Edition)");
+        let found = vec![original.clone(), reissue];
+        let chosen = best_release(&wanted, found, Proof::Isrc).unwrap();
+        assert_eq!(&*chosen.track.album, "Meteora (20th Anniversary Edition)");
+        assert!(!on_release(&wanted, &original));
+        // without the shared release the recording is still found
+        assert!(best_release(&wanted, vec![original], Proof::Isrc).is_some());
+    }
+
+    #[test]
+    fn a_release_is_the_same_with_its_kind_or_without() {
+        let mut wanted = song("Song", "Artist", 200);
+        let single = on(track("Song", "Artist", 200), "Song - Single");
+        assert!(on_release(&wanted, &single));
+        wanted.album = "Song".into();
+        assert!(on_release(&wanted, &single));
+        wanted.album = "The Album".into();
+        assert!(!on_release(&wanted, &single));
     }
 
     #[test]
