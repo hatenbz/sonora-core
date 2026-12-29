@@ -33,6 +33,7 @@ use crate::webplayer::AppleOutput;
 use crate::{apple, systemplayer};
 
 pub(crate) mod ai;
+pub(crate) mod far;
 mod foresight;
 pub(crate) mod listening;
 pub(crate) mod radio;
@@ -182,6 +183,9 @@ pub struct Playback {
     pub tap: u64,
     /// The device that plays in place of Sonora, for an account its service denies.
     pub device: Option<PlaybackDevice>,
+    /// The other device of the listener that this is about, while it is the chosen one. Nothing sounds
+    /// on this phone then.
+    pub away: Option<far::AwayDevice>,
 }
 
 /// Why a song is in the queue, which decides the heading it stands under.
@@ -499,6 +503,10 @@ struct Shown {
     opening: Duration,
     /// What was said ahead of the player.
     foreseen: Option<foresight::Foreseen>,
+    /// When the play under way began, as the history knows it.
+    began: Option<i64>,
+    /// How loud the phone plays, in percent, once the app said so.
+    volume: Option<u8>,
 }
 
 /// The way in to the player task.
@@ -512,10 +520,19 @@ pub(crate) struct Handle {
     taps: Arc<AtomicU64>,
     accounts: Arc<Accounts>,
     stock: Arc<dyn Stock>,
+    stage: Arc<far::Stage>,
 }
 
 impl Handle {
+    /// Sends what the listener or the app wants, to the chosen device when it is about its player.
     pub fn send(&self, command: Command) {
+        if !self.stage.takes(&command) {
+            self.send_own(command);
+        }
+    }
+
+    /// Sends `command` to the player of this phone.
+    pub(crate) fn send_own(&self, command: Command) {
         if command.overtakes() {
             self.claim();
         }
@@ -533,11 +550,13 @@ impl Handle {
     }
 
     pub fn playback(&self) -> Playback {
-        self.shown().playback.clone()
+        let away = self.stage.playback();
+        away.unwrap_or_else(|| self.shown().playback.clone())
     }
 
     pub fn queue(&self) -> Queue {
-        self.shown().queue.clone()
+        let away = self.stage.queue();
+        away.unwrap_or_else(|| self.shown().queue.clone())
     }
 
     /// The current engine's analyzer, together with the generation that owns its samples.
@@ -562,7 +581,8 @@ pub(crate) trait Stock: Send + Sync {
     fn online(&self) -> bool;
 }
 
-/// Starts the player task on `runtime` and answers the way in to it. `Handle::playback` tells the
+/// Starts the player task on `runtime` and answers the way in to it. What it tells goes to the listener
+/// and what other devices should do to the second of the pair. `Handle::playback` tells the
 /// settings of the last launch from the first moment.
 pub(crate) fn start(
     runtime: &tokio::runtime::Handle,
@@ -571,10 +591,18 @@ pub(crate) fn start(
     history: Arc<History>,
     keeper: Keeper,
     reports: Reports,
-    listener: Arc<dyn Listener>,
+    (listener, orders): (Arc<dyn Listener>, UnboundedSender<(i64, account::Order)>),
 ) -> Handle {
     let (commands, incoming) = unbounded_channel();
     let shown = Arc::new(Mutex::new(Shown::default()));
+    let taps = Arc::<AtomicU64>::default();
+    let stage = Arc::new(far::Stage::new(
+        listener,
+        shown.clone(),
+        taps.clone(),
+        accounts.clone(),
+        orders,
+    ));
     let deck = Deck::new(
         accounts.clone(),
         stock.clone(),
@@ -582,7 +610,7 @@ pub(crate) fn start(
         keeper,
         reports,
         Outward {
-            listener,
+            listener: stage.clone(),
             shown: shown.clone(),
             commands: commands.clone(),
         },
@@ -601,9 +629,10 @@ pub(crate) fn start(
         commands,
         shown,
         starts: Arc::default(),
-        taps: Arc::default(),
+        taps,
         accounts,
         stock,
+        stage,
     }
 }
 
@@ -727,6 +756,8 @@ struct Deck {
     noted: Option<(String, TrackId)>,
     /// The play the history was told of last, until it is over.
     made: Option<Made>,
+    /// The queue, its modes and the volume as the Sonora account was told of them last.
+    told_line: (u64, bool, Repeat, Option<u8>),
     /// The song that goes on here from another device and when its play began there.
     goes_on: Option<(TrackId, i64)>,
     listener: Arc<dyn Listener>,
@@ -867,6 +898,7 @@ impl Deck {
             written: None,
             noted: None,
             made: None,
+            told_line: Default::default(),
             goes_on: None,
             listener,
             shown,
@@ -1010,11 +1042,29 @@ impl Deck {
         };
         let jumped = playing.is_some() && std::mem::take(&mut self.jumped);
         let (now, listened) = (self.now(), self.streams.listened());
+        let volume = self
+            .shown
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .volume;
+        let line = (
+            self.order.revision(),
+            self.order.shuffle(),
+            self.repeat(),
+            volume,
+        );
+        let relined = self.told_line != line;
+        self.told_line = line;
         self.reports
-            .follow(playing, jumped, now, listened, || account::Playing {
-                next: ahead(&self.order, &self.guests, self.slug.as_deref()),
-                began: self.made.as_ref().map(|made| made.at),
-                ..Default::default()
+            .follow(playing, (jumped, relined), now, listened, || {
+                account::Playing {
+                    next: ahead(&self.order, &self.guests, self.slug.as_deref()),
+                    began: self.made.as_ref().map(|made| made.at),
+                    shuffle: line.1,
+                    repeat: far::repeat_there(line.2),
+                    volume,
+                    ..Default::default()
+                }
             });
         self.count_play();
         self.pass_sections();
@@ -2766,6 +2816,7 @@ impl Deck {
                     millis: at.duration_since(SystemTime::UNIX_EPOCH).map_or(0, millis),
                 },
             }),
+            away: None,
         };
         let revision = self.order.revision();
         let reason = |position| match self.order.kind(position) {
@@ -2811,6 +2862,7 @@ impl Deck {
                 .map(|engine| (engine.generation, engine.player.spectrum()));
         }
         shown.opening = self.opening();
+        shown.began = self.made.as_ref().map(|made| made.at);
         shown.since = Some(Instant::now());
         let playback = (shown.playback != playback).then(|| {
             // A position that only moved is reported by `progress`.

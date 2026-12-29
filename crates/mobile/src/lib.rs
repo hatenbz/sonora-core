@@ -377,6 +377,12 @@ impl Sonora {
             })
             .await;
         });
+        let (orders, incoming) = tokio::sync::mpsc::unbounded_channel();
+        let (sending, incoming) = (following.clone(), tokio::sync::Mutex::new(incoming));
+        runtime.spawn(async move {
+            let send = || sending.send_orders(&incoming);
+            guard::lasting("the orders for other devices", send).await;
+        });
         let teller = following.clone();
         let player = player::start(
             runtime.handle(),
@@ -393,19 +399,20 @@ impl Sonora {
                 listener.clone(),
                 Arc::new(move |playing| teller.plays(playing)),
             ),
-            listener,
+            (listener, orders),
         );
         let (pauser, warmer) = (player.clone(), player.clone());
         let (signed, link) = (accounts.clone(), network.clone());
         following.take_hands(sonora_account::Hands {
-            pause: Box::new(move || pauser.send(player::Command::Aside)),
+            pause: Box::new(move || pauser.send_own(player::Command::Aside)),
             warm: Box::new(move |song| {
                 let slug = signed.slug_like(&song.provider);
                 let id = account::track(song).id;
                 if let (Some(slug), Some(id), false) = (slug, id, link.link().metered) {
-                    warmer.send(player::Command::Warm { slug, id });
+                    warmer.send_own(player::Command::Warm { slug, id });
                 }
             }),
+            player: player.clone(),
         });
         log::info!(
             "core: started with {} providers",
