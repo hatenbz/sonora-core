@@ -118,14 +118,9 @@ pub struct About {
 }
 
 impl About {
+    /// Whether music of `login` can play there, going by what the app knows of its accounts.
     pub fn access(&self, login: &Login) -> Access {
-        if self.logins.contains(login) {
-            return Access::Granted;
-        }
-        match self.logins.iter().any(|own| own.provider == login.provider) {
-            true => Access::OtherAccount,
-            false => Access::SignedOut,
-        }
+        access(&self.logins, login)
     }
 }
 
