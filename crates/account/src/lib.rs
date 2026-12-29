@@ -18,7 +18,8 @@ use archive::history::Store;
 use music::answer::Bounded as _;
 use music::cover::is_public;
 use music::{
-    ArtistRef, Isrc, ItemId, Track, TrackId, UNKNOWN_ARTIST, credentials, link, picture, tls,
+    ArtistRef, Isrc, ItemId, SongRef, Track, TrackId, UNKNOWN_ARTIST, credentials, link, picture,
+    tls,
 };
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -320,6 +321,22 @@ pub fn track(song: &Song) -> Track {
         explicit: song.explicit,
         ..Track::default()
     }
+}
+
+/// What finds `song` on another service, or `None` for a song without a title.
+pub fn song_ref(song: &Song) -> Option<SongRef> {
+    let artists = song.artists.iter().map(|artist| artist.name.trim());
+    (!song.name.trim().is_empty()).then(|| SongRef {
+        title: song.name.clone(),
+        artists: artists
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        album: song.album.clone(),
+        duration: music::length(Duration::from_millis(song.duration_ms)),
+        isrc: song.isrc.as_deref().and_then(Isrc::read),
+        explicit: song.explicit,
+    })
 }
 
 /// Whether the slugs `one` and `other` stand for the same service. A second account with a service has a

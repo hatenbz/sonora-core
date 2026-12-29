@@ -50,6 +50,24 @@ pub fn around(at: usize, count: usize) -> Range<usize> {
     start..start + AROUND
 }
 
+/// Where `song` stands among the `tracks` of its album. A service can list one recording under several
+/// ids, so a song missing under its own is found by its ISRC and then by its name.
+pub fn place(song: &Track, tracks: &[Track]) -> Option<usize> {
+    let name = song.name.trim().to_lowercase();
+    let isrc = song.meta.isrc.as_deref();
+    tracks
+        .iter()
+        .position(|track| song.id.is_some() && track.id == song.id)
+        .or_else(|| {
+            let same = |track: &Track| isrc.is_some() && track.meta.isrc.as_deref() == isrc;
+            tracks.iter().position(same)
+        })
+        .or_else(|| {
+            let same = |track: &Track| track.name.trim().to_lowercase() == name;
+            tracks.iter().position(same)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,6 +85,30 @@ mod tests {
             ..Track::default()
         };
         assert_eq!(kinds(&track), ["House", "late night"]);
+    }
+
+    #[test]
+    fn a_song_is_found_on_its_album_under_another_id() {
+        let track = |id: &str, name: &str, isrc: Option<&str>| Track {
+            id: Some(id.into()),
+            name: name.into(),
+            meta: TrackMeta {
+                isrc: isrc.map(Into::into),
+                ..TrackMeta::default()
+            }
+            .into(),
+            ..Track::default()
+        };
+        let album = [
+            track("1", "Intro", None),
+            track("2", "Riptide", Some("AULI01385760")),
+            track("3", "Riptide", None),
+        ];
+        assert_eq!(place(&track("3", "Riptide", None), &album), Some(2));
+        let isrc = Some("AULI01385760");
+        assert_eq!(place(&track("9", "Riptide (Live)", isrc), &album), Some(1));
+        assert_eq!(place(&track("9", "intro ", None), &album), Some(0));
+        assert_eq!(place(&track("9", "Georgia", None), &album), None);
     }
 
     #[test]
