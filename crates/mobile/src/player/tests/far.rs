@@ -905,6 +905,50 @@ async fn a_new_connection_changes_nothing_by_itself() {
 }
 
 #[tokio::test]
+async fn a_server_that_forgot_the_devices_leaves_the_stage_as_it_is() {
+    let mut phone = Phone::new().await;
+    phone.stage.found(plays(&["u"], 0, true));
+    let there = |phone: &Phone| phone.handle.playback().away.is_some();
+    // the phone is back before the desk
+    phone.stage.opened();
+    phone.stage.found(None);
+    phone.stage.connected(Vec::new());
+    phone.stage.wait(Duration::from_secs(15));
+    phone.settle().await;
+    assert!(there(&phone) && phone.name() == "u");
+    // the desk is back, and tells of its song a moment later
+    phone.stage.connected(vec![desk()]);
+    assert!(there(&phone));
+    phone.stage.found(plays(&["z"], 0, true));
+    phone.stage.wait(Duration::from_secs(21));
+    assert!(there(&phone) && phone.name() == "z");
+}
+
+#[tokio::test]
+async fn a_device_that_stays_away_after_a_new_connection_leaves_the_stage() {
+    let phone = Phone::new().await;
+    phone.stage.found(plays(&["u"], 0, true));
+    phone.stage.opened();
+    phone.stage.found(None);
+    phone.stage.connected(Vec::new());
+    phone.stage.wait(Duration::from_secs(21));
+    assert!(phone.handle.playback().away.is_none());
+    assert!(phone.stage.devices().is_empty());
+}
+
+#[tokio::test]
+async fn a_device_that_is_back_without_music_leaves_the_stage_soon() {
+    let phone = Phone::new().await;
+    phone.stage.found(plays(&["u"], 0, true));
+    phone.stage.opened();
+    phone.stage.found(None);
+    phone.stage.connected(vec![desk()]);
+    phone.stage.wait(Duration::from_secs(4));
+    assert!(phone.handle.playback().away.is_none());
+    assert_eq!(phone.name(), "");
+}
+
+#[tokio::test]
 async fn a_claim_nobody_heard_of_goes_out_with_the_next_connection() {
     let mut phone = Phone::new().await;
     phone.rig.album(&["a"], 0);

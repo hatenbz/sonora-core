@@ -32,6 +32,9 @@ const SOON: Duration = Duration::from_secs(3);
 const TRY: Duration = Duration::from_secs(5);
 /// How often the other devices are told of this one over one connection before that waits for the next.
 const TRIES: u8 = 5;
+/// How long an order waits for a device that the account does not know at the moment. All of them have to
+/// connect again once the server was restarted.
+const RETURN: Duration = Duration::from_secs(10);
 /// How often the clock of the device on the stage goes on.
 const BEAT: Duration = Duration::from_secs(1);
 /// How long the phone stays connected once it is silent and nobody looks at it, so another device can have it
@@ -457,7 +460,10 @@ impl Following {
                         account::reconnect();
                         return log::warn!("account: an order for another device took too long");
                     }
-                    sent = account::order(member, to, order) => sent,
+                    sent = deliver(member, to, order, || {
+                        let waits = at.elapsed().is_ok_and(|waited| waited < RETURN);
+                        waits && self.stage().is_some_and(|stage| stage.lists(to))
+                    }) => sent,
                 };
                 let Err(error) = sent else { return };
                 log::warn!("account: the other device cannot be reached: {error:#}");
@@ -699,6 +705,24 @@ async fn take(member: &Member, wanted: impl Fn() -> bool) -> bool {
         }
     }
     false
+}
+
+/// Has the device `to` carry out `order`. It is asked again for as long as it is `expected` back, since an
+/// order for a device that is not connected reaches nobody.
+async fn deliver(
+    member: &Member,
+    to: i64,
+    order: Order,
+    expected: impl Fn() -> bool,
+) -> anyhow::Result<()> {
+    loop {
+        let sent = account::order(member, to, order.clone()).await;
+        let away = |error: &anyhow::Error| Refusal::of(error) == Some(Refusal::Away);
+        if !sent.as_ref().is_err_and(away) || !expected() {
+            return sent;
+        }
+        sleep(BEAT).await;
+    }
 }
 
 /// How long an errand from `at` may still take. A clock that was set back says nothing.
@@ -976,6 +1000,21 @@ mod tests {
         let (told, (asked, _)) = tokio::join!(take(&member, || true), serving);
         assert!(told);
         assert_eq!(asked, "POST /api/playing/take");
+    }
+
+    #[tokio::test]
+    async fn an_order_waits_for_a_device_that_is_expected_back() {
+        let (server, member) = server().await;
+        let serving = async {
+            answer(&server, "404 Not Found").await;
+            answer(&server, "204 No Content").await
+        };
+        let (sent, (asked, _)) = tokio::join!(deliver(&member, 1, Order::Next, || true), serving);
+        assert!(sent.is_ok());
+        assert_eq!(asked, "POST /api/playing/order");
+        let gone = answer(&server, "404 Not Found");
+        let (sent, _) = tokio::join!(deliver(&member, 1, Order::Next, || false), gone);
+        assert_eq!(Refusal::of(&sent.unwrap_err()), Some(Refusal::Away));
     }
 
     #[tokio::test]

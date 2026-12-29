@@ -38,6 +38,11 @@ pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
 const ASKED_HOLD: Duration = Duration::from_secs(10);
 /// How long the other devices may take to pause once they were told that this phone plays.
 const QUIET_BY: Duration = Duration::from_secs(10);
+/// How long the device on the stage may take to connect again after this phone did. A server that was
+/// restarted knows neither the devices nor what they play until each of them is back.
+const RETURN: Duration = Duration::from_secs(20);
+/// How long a device that is back may take to tell what it plays.
+const WORD: Duration = Duration::from_secs(3);
 /// How many songs go to another device at once.
 const MOST_SONGS: usize = 500;
 
@@ -130,6 +135,16 @@ struct Foreseen {
     from: Option<(Login, String)>,
 }
 
+/// The device on the stage, kept there until it is back on a new connection.
+struct Returning {
+    id: i64,
+    until: Instant,
+    /// Whether the account does not list it.
+    missing: bool,
+    /// What the account told in place of what plays there, which counts once the device stays away.
+    word: Option<Option<Elsewhere>>,
+}
+
 /// Playback on its way to another device.
 struct Moving {
     to: i64,
@@ -188,6 +203,7 @@ struct State {
     adopted: Option<(i64, String, Duration)>,
     /// Whether the next word of the others is the first one of a connection.
     fresh: bool,
+    returning: Option<Returning>,
     /// The device that was last heard playing and its song.
     playing_there: Option<(i64, String)>,
     /// What the player here told last.
@@ -453,6 +469,11 @@ impl Stage {
         self.state().held
     }
 
+    /// Whether the device `id` is among the connected ones as far as this phone knows.
+    pub fn lists(&self, id: i64) -> bool {
+        self.state().companion(id).is_some()
+    }
+
     /// Tells the listener that the other devices did not hear that playback is here now, in case one of them
     /// still plays.
     pub fn unheard(&self) {
@@ -486,6 +507,13 @@ impl Stage {
     pub fn opened(&self) {
         let mut state = self.state();
         (state.fresh, state.knows_devices) = (true, false);
+        let shown = state.playing_elsewhere().map(|(shown, _)| shown.id);
+        state.returning = shown.map(|id| Returning {
+            id,
+            until: Instant::now() + RETURN,
+            missing: false,
+            word: None,
+        });
         state.looked_up.clear();
         if state.held && state.took.is_none() {
             // nobody heard of it over the last one
@@ -496,6 +524,15 @@ impl Stage {
     /// Takes in what the last of the other devices plays or paused.
     pub fn found(&self, found: Option<Elsewhere>) {
         let mut state = self.state();
+        if let Some(returning) = &mut state.returning {
+            // a device that is back first may only have paused long ago
+            let set_out = |found: &Elsewhere| found.playing || found.id == returning.id;
+            if !found.as_ref().is_some_and(set_out) {
+                returning.word = Some(found);
+                return;
+            }
+            state.returning = None;
+        }
         let fresh = std::mem::take(&mut state.fresh);
         let there = found.as_ref().map(There::new);
         if let (Some(found), Some(there)) = (&found, &there) {
@@ -570,7 +607,18 @@ impl Stage {
         let lost = state.moving.take_if(gone);
         let lost = lost.and_then(|moving| state.companion(moving.to));
         let lost = lost.map(|companion| companion.device.name.clone());
-        state.companions = devices.iter().map(Companion::new).collect();
+        let mut companions: Vec<_> = devices.iter().map(Companion::new).collect();
+        if let Some(mut returning) = state.returning.take() {
+            let known = |companion: &Companion| companion.id == returning.id;
+            returning.missing = !companions.iter().any(known);
+            if returning.missing {
+                companions.extend(state.companions.drain(..).find(known));
+            } else {
+                returning.until = returning.until.min(Instant::now() + WORD);
+            }
+            state.returning = Some(returning);
+        }
+        state.companions = companions;
         state.knows_devices = true;
         self.adopt(&mut state);
         self.look_up(&mut state);
@@ -585,7 +633,7 @@ impl Stage {
     pub fn forget(&self) {
         let mut state = self.state();
         state.companions.clear();
-        (state.told, state.moving) = (None, None);
+        (state.told, state.moving, state.returning) = (None, None, None);
         state.forget_foreseen();
         drop(state);
         self.show();
@@ -877,6 +925,7 @@ impl Stage {
         let moving = state.moving.take_if(|moving| moving.to == id).is_some();
         let shown = self.away(&state).is_some_and(|away| away.there.id == id);
         state.companions.retain(|companion| companion.id != id);
+        state.returning.take_if(|returning| returning.id == id);
         if shown {
             state.forget_foreseen();
             if let Some((there, _)) = &mut state.told {
@@ -891,9 +940,32 @@ impl Stage {
         }
     }
 
+    /// Takes the account at its word once the device on the stage did not come back.
+    fn give_up_waiting(&self) {
+        let mut state = self.state();
+        let late = state
+            .returning
+            .take_if(|returning| returning.until <= Instant::now());
+        let Some(Returning {
+            id, missing, word, ..
+        }) = late
+        else {
+            return;
+        };
+        if missing {
+            state.companions.retain(|companion| companion.id != id);
+        }
+        drop(state);
+        match word {
+            Some(word) => self.found(word),
+            None => self.show(),
+        }
+    }
+
     /// Has the clock of the app go on, which hears nothing of the time that passes on another device, and
     /// takes back what a device ignored.
     pub fn tick(&self) {
+        self.give_up_waiting();
         let telling = self.telling();
         let mut state = self.state();
         let name = |state: &State, id: i64| {
@@ -1443,6 +1515,7 @@ impl Stage {
             .for_each(|asked| back(&mut asked.at));
         (state.moving.iter_mut()).for_each(|moving| back(&mut moving.until));
         state.starting.iter_mut().for_each(back);
+        (state.returning.iter_mut()).for_each(|returning| back(&mut returning.until));
         state.took.iter_mut().for_each(back);
         state
             .playing

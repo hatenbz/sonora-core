@@ -21,12 +21,15 @@ const SILENCE: Duration = Duration::from_secs(50);
 const SOON: Duration = Duration::from_secs(1);
 /// The longest wait before a try, which is also how often a server without open connections is asked.
 const EVERY: Duration = Duration::from_secs(60);
+/// The longest wait before a try with a server that has open connections. It is soon back when it was restarted,
+/// and until then the listener's devices are out of each other's sight.
+const NEAR: Duration = Duration::from_secs(8);
 /// How long a connection has to last before the next one is opened soon again. One that ends at once
 /// would otherwise be opened every second, with a sync each time.
 const LASTING: Duration = Duration::from_secs(10);
-/// How long the connection may be gone before the other devices count as gone too. The server takes about
-/// as long to give up a device that went silent.
-const GONE: Duration = Duration::from_secs(10);
+/// How long the connection may be gone before the other devices count as gone too. A server that is
+/// restarted is back by then, and the music on another device plays on in the meantime.
+const GONE: Duration = Duration::from_secs(30);
 /// A connection may stay open for as long as it likes.
 const FOREVER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// The longest event that is read, in bytes.
@@ -95,7 +98,8 @@ pub async fn follow(member: &Member, kind: &str, hurry: &Notify, mut tell: impl 
         }
         wait = match opened.is_some_and(|since: Instant| since.elapsed() >= LASTING) {
             true => SOON,
-            false => (wait * 2).min(EVERY),
+            false if is_old(&member.server) => (wait * 2).min(EVERY),
+            false => (wait * 2).min(NEAR),
         };
         let waited = async {
             // a short gap goes unnoticed, and a longer one leaves nothing to rely on
@@ -395,6 +399,35 @@ mod tests {
             gap = serving => gap,
         };
         assert!(gap >= GONE - SOON, "gone after {gap:?}");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_down_for_long_is_still_asked_often() {
+        const LIVE: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+        let (listener, member) = server().await;
+        let (hurry, opened, tried) = (Notify::new(), Notify::new(), Notify::new());
+        let following = follow(&member, "phone", &hurry, |news| match news {
+            News::Open => opened.notify_one(),
+            // told after every try that failed
+            News::History => tried.notify_one(),
+            _ => {}
+        });
+        let serving = async {
+            drop(answer(&listener, LIVE).await);
+            opened.notified().await;
+            drop(listener);
+            tokio::time::pause();
+            for _ in 0..12 {
+                let last = Instant::now();
+                tried.notified().await;
+                let waited = last.elapsed();
+                assert!(waited <= NEAR + SOON, "asked again after {waited:?}");
+            }
+        };
+        tokio::select! {
+            () = following => panic!("nobody was signed out"),
+            () = serving => {}
+        }
     }
 
     #[tokio::test]
