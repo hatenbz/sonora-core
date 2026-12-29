@@ -9,7 +9,7 @@ mod now;
 
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -88,6 +88,8 @@ pub enum Refusal {
     SignedOut,
     /// Too much was asked in a short time.
     Busy,
+    /// The device an order is for is not connected.
+    Away,
 }
 
 impl Refusal {
@@ -107,6 +109,7 @@ impl fmt::Display for Refusal {
             Self::NotAServer => "the server has no sign-in for apps",
             Self::SignedOut => "the device was signed out",
             Self::Busy => "the server was asked too often",
+            Self::Away => "the device is not connected",
         })
     }
 }
@@ -435,16 +438,27 @@ async fn send(
     }
 }
 
-fn http() -> &'static reqwest::Client {
-    static HTTP: OnceLock<reqwest::Client> = OnceLock::new();
-    HTTP.get_or_init(|| {
-        tls::preconfigure(reqwest::Client::builder())
-            .timeout(PATIENCE)
-            // a code or the history sent on elsewhere would reach a server nobody signed in to
-            .redirect(link::same_host())
-            .build()
-            .unwrap_or_default()
-    })
+/// The client every request to a server goes through. It is of this crate alone, so [`reconnect`] leaves
+/// the connections to every other service as they are.
+static HTTP: LazyLock<Mutex<reqwest::Client>> = LazyLock::new(|| Mutex::new(client()));
+
+/// Has every request from now on go over a new connection. One that led through a network that is gone
+/// looks open for long, and whatever is sent over it waits in vain.
+pub fn reconnect() {
+    *HTTP.lock().unwrap_or_else(PoisonError::into_inner) = client();
+}
+
+fn http() -> reqwest::Client {
+    HTTP.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+fn client() -> reqwest::Client {
+    tls::preconfigure(reqwest::Client::builder())
+        .timeout(PATIENCE)
+        // a code or the history sent on elsewhere would reach a server nobody signed in to
+        .redirect(link::same_host())
+        .build()
+        .unwrap_or_default()
 }
 
 fn file() -> PathBuf {

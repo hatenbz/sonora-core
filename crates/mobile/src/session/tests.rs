@@ -10,6 +10,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::*;
 use crate::player::tests::NoCatalogue;
 
+mod logins;
 mod shown;
 mod slots;
 

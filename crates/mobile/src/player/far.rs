@@ -1,35 +1,45 @@
-//! The player of another device of the listener, which the app shows and controls in place of the
-//! phone's own while that device is the chosen one.
+//! The listener's other Sonora apps next to the player of this phone. All of them share one playback: the
+//! device that starts to play takes it, and the others pause and show that one.
 //!
-//! The [`Stage`] stands between the player and the app. It lets the phone's own word through or tells
-//! what the other device plays, and what the listener taps goes to whichever of them is on it. A tap
-//! shows at once what it will lead to, and the word of the other device follows.
+//! The [`Stage`] stands between the player and the app. It lets the phone's own word through while playback
+//! is here or nowhere, and tells what the other device plays or paused otherwise. What the listener taps goes
+//! to whichever of them is on it. A tap shows at once what it will lead to, and the word of the other device
+//! follows.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant, SystemTime};
 
-use account::{Device, Elsewhere, Order, Song, Spot};
-use logic::queue::QueuePlacement;
-use music::cover::is_public;
-use tokio::sync::mpsc::UnboundedSender;
-
-use super::{
-    Command, Handle, Listener, Playback, PlayerNotice, Problem, Queue, Queued, QueuedAs, Repeat,
-    SessionNotice, Shown, Status, Together, millis,
+use account::connect::{self as sonora, About, Access, Companion, Handover, Login, There};
+use account::{Device, Elsewhere, GAP, Now, Order, Song, Spot, Told};
+use logic::connect::{
+    HOLD, Held, Shift, Shifting, current_id, jumped, seeked, skipped_back, skipped_forward, started,
 };
-use crate::connect::PlaybackDeviceKind;
-use crate::models;
+use logic::queue::{QueueKind, QueuePlacement, gap_target};
+use logic::station::Station;
+use music::TrackId;
+use music::connect::{Collection, QueuedTrack, Shuffle, Snapshot, Start};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
+use tokio::time::timeout;
+
+use super::handed::{self, Handed};
+use super::{
+    Command, Handle, Listener, Origin, Playback, PlayerNotice, Problem, Queue, Queued, QueuedAs,
+    RESTART_AFTER, SessionNotice, Shown, Status, Together, connected, millis, repeated,
+};
+use crate::connect::{PlaybackDevice, PlaybackDeviceKind};
 use crate::session::Accounts;
 
-/// How long a song that was asked for may take to play there, before what the device tells counts
-/// again.
-const PATIENCE: Duration = Duration::from_secs(10);
-/// How long the listener may look away before a paused device is not the chosen one any more.
-const ABSENT: Duration = Duration::from_secs(10 * 60);
-/// How many songs behind the chosen one go to another device, and how many before it.
-const AHEAD: usize = 500;
-const BEHIND: usize = 20;
+/// How long playback may take to arrive at another device, and how long an errand is worth carrying out.
+pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
+/// How long a song that was asked for may take to play there, before what the device tells counts again.
+const ASKED_HOLD: Duration = Duration::from_secs(10);
+/// How long the other devices may take to pause once they were told that this phone plays.
+const QUIET_BY: Duration = Duration::from_secs(10);
+/// How many songs go to another device at once.
+const MOST_SONGS: usize = 500;
 
 /// One line of the device list, which is this phone or another Sonora app of the listener.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -71,777 +81,1491 @@ pub struct AwayDevice {
     pub volume: Option<u8>,
 }
 
-/// What the chosen device plays.
-struct View {
-    state: Elsewhere,
-    /// When `state` was right.
-    since: Instant,
-    /// Whether the song is the phone's own and the device has not been given it yet.
-    ours: bool,
-    /// Until when the song that was asked for may still be on its way.
-    due: Option<Instant>,
+/// Something the account is to do for the player, and when it was asked for.
+pub(crate) type Sent = (SystemTime, Errand);
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Errand {
+    /// Has the device with this id do something.
+    Order(i64, Order),
+    /// Has every other device pause, since this phone has playback now.
+    Take,
+}
+
+/// What the player here has to say to the listener's other devices.
+pub(crate) struct Outbox {
+    /// What plays or waits here, while this phone has playback.
+    pub now: watch::Sender<Told>,
+    pub about: watch::Sender<About>,
+    /// The device list, which the app reads again once it changed.
+    pub rows: watch::Sender<Vec<DeviceRow>>,
+    errands: UnboundedSender<Sent>,
+}
+
+impl Outbox {
+    pub fn new() -> (Arc<Self>, UnboundedReceiver<Sent>) {
+        let (errands, sent) = unbounded_channel();
+        let outbox = Self {
+            now: watch::Sender::new((Now::Over, Instant::now())),
+            about: watch::Sender::new(About {
+                idle: true,
+                ..About::default()
+            }),
+            rows: watch::Sender::default(),
+            errands,
+        };
+        (Arc::new(outbox), sent)
+    }
+
+    fn send(&self, errand: Errand) {
+        self.errands.send((SystemTime::now(), errand)).ok();
+    }
+}
+
+/// What was asked of the player of another device, shown until that device tells of it.
+struct Foreseen {
+    shift: Shift,
+    at: Instant,
+    /// The account and its service when other music was started than what played there.
+    from: Option<(Login, String)>,
+}
+
+/// Playback on its way to another device.
+struct Moving {
+    to: i64,
+    playing: bool,
+    /// The device it comes from, or nothing for this phone.
+    from: Option<i64>,
+    until: Instant,
+}
+
+/// The music that can move to another device.
+struct Music {
+    /// The device that has it, or nothing for this phone.
+    source: Option<i64>,
+    /// The account it is from. `None` for an app that does not say.
+    login: Option<Login>,
+    /// The slug of the account here that plays it, or of the one it is from there.
+    provider: String,
+    state: Arc<Snapshot>,
+    began: Option<i64>,
+}
+
+/// The other device on the stage.
+struct Away {
+    companion: Companion,
+    there: There,
+    /// The account here that the music is from.
+    slug: String,
 }
 
 #[derive(Default)]
 struct State {
-    /// The last device that played, as the account told of it, and when.
-    found: Option<(Elsewhere, Instant)>,
-    devices: Vec<Device>,
-    chosen: Option<Device>,
-    view: Option<View>,
-    /// Whether the next word is the first one of a connection.
+    /// The other apps that are connected.
+    companions: Vec<Companion>,
+    /// Whether the account told of them since the connection was opened.
+    knows_devices: bool,
+    /// What the last of them to play told last, with its volume in percent.
+    told: Option<(There, Option<u8>)>,
+    foreseen: Option<Foreseen>,
+    /// Whether it plays as the listener asked, and where in the song that was.
+    playing: Option<Held<(bool, Duration)>>,
+    volume: Option<Held<u8>>,
+    shuffle: Option<Held<Shuffle>>,
+    repeat: Option<Held<music::connect::Repeat>>,
+    /// Whether playback is here. The other devices pause for it, and are told of the player here.
+    held: bool,
+    /// When the others were told so.
+    took: Option<Instant>,
+    /// Whether another device took playback while they were being told.
+    contested: bool,
+    /// Whether the player here has yet to fall silent, since another device has playback.
+    leaving: bool,
+    /// Until when the player here may load what it was given from elsewhere.
+    starting: Option<Instant>,
+    moving: Option<Moving>,
+    /// What was last taken over from a device that is gone, so it is not taken twice.
+    adopted: Option<(i64, String, Duration)>,
+    /// Whether the next word of the others is the first one of a connection.
     fresh: bool,
-    /// When the listener last looked away from the app.
-    left: Option<Instant>,
+    /// The device that was last heard playing and its song.
+    playing_there: Option<(i64, String)>,
+    /// What the player here told last.
+    own: Option<Told>,
+    /// The number of the last tap that another device took.
+    tap: u64,
+    /// The occurrences in the queue the app was told of last, which its places count.
+    listed: Vec<String>,
+    /// Whether the app was last told of another device.
+    shows_away: bool,
+    /// Whether what another device was started with goes on by itself in its collection.
+    completes: bool,
+    /// Songs and playlists that were asked for already, by account.
+    looked_up: HashSet<(String, String)>,
+    /// What playlists are called, by account and id.
+    names: HashMap<(String, String), String>,
 }
 
 impl State {
-    /// How far into its song the device in `view` is.
-    fn position(&self) -> u64 {
-        let Some(view) = &self.view else { return 0 };
-        position(&view.state, view.since)
+    /// What the last of the other devices plays or paused, with what was asked of it drawn over its word.
+    fn there(&self) -> Option<There> {
+        let mut there = self.told.as_ref()?.0.clone();
+        let device = there.device.id.clone();
+        if let Some(foreseen) = self.foreseen.as_ref().filter(|asked| asked.holds()) {
+            there.state = foreseen.shift.over(&there.state);
+            if let Some((login, provider)) = &foreseen.from {
+                there.login = Some(login.clone());
+                there.provider = provider.clone();
+            }
+        }
+        if let Some(held) = self.playing.as_ref().filter(|held| held.holds(&device)) {
+            let (playing, position) = held.value;
+            if there.state.playing != playing {
+                let state = Arc::make_mut(&mut there.state);
+                (state.playing, state.position) = (playing, position);
+                state.stamp = SystemTime::now().checked_sub(held.asked.elapsed());
+            }
+        }
+        if let Some(held) = self.shuffle.as_ref().filter(|held| held.holds(&device)) {
+            Arc::make_mut(&mut there.state).shuffle = Some(held.value);
+        }
+        if let Some(held) = self.repeat.as_ref().filter(|held| held.holds(&device)) {
+            Arc::make_mut(&mut there.state).repeat = Some(held.value);
+        }
+        Some(there)
+    }
+
+    fn companion(&self, id: i64) -> Option<&Companion> {
+        self.companions.iter().find(|companion| companion.id == id)
+    }
+
+    /// Whether the device that had the music of `there` is gone or has none any more.
+    fn is_left(&self, there: &There) -> bool {
+        let companion = self.companion(there.id);
+        !there.state.playing && !companion.is_some_and(Companion::holds_music)
+    }
+
+    /// The other device with playback, when it is connected.
+    fn playing_elsewhere(&self) -> Option<(&Companion, There)> {
+        let there = self.there().filter(|_| !self.held)?;
+        let companion = self.companion(there.id)?;
+        (!self.is_left(&there)).then_some((companion, there))
+    }
+
+    /// Drops what was foreseen of the device once its last word shows it.
+    fn settle(&mut self) {
+        let Some((there, volume)) = &self.told else {
+            return;
+        };
+        let state = &there.state;
+        if let Some(asked) = &mut self.foreseen {
+            asked.shift.reported = state.clone();
+        }
+        self.foreseen.take_if(|asked| asked.shift.landed(state));
+        self.playing.take_if(|held| held.value.0 == state.playing);
+        self.volume.take_if(|held| Some(held.value) == *volume);
+        let shuffles = state.shuffle.map(Shuffle::shuffles);
+        self.shuffle
+            .take_if(|held| Some(held.value.shuffles()) == shuffles);
+        self.repeat.take_if(|held| Some(held.value) == state.repeat);
+    }
+
+    /// Forgets what was foreseen of a device and did not come. Answers whether there was anything, and whether
+    /// it was a song that never played.
+    fn run_out(&mut self) -> (bool, bool) {
+        let over = |asked: Instant| asked.elapsed() >= HOLD;
+        let held = [
+            self.playing.take_if(|held| over(held.asked)).is_some(),
+            self.volume.take_if(|held| over(held.asked)).is_some(),
+            self.shuffle.take_if(|held| over(held.asked)).is_some(),
+            self.repeat.take_if(|held| over(held.asked)).is_some(),
+        ];
+        let foreseen = self.foreseen.take_if(|asked| !asked.holds());
+        let ignored = foreseen.as_ref().is_some_and(|asked| asked.shift.new_track);
+        (held.contains(&true) || foreseen.is_some(), ignored)
+    }
+
+    fn forget_foreseen(&mut self) {
+        (self.foreseen, self.playing) = (None, None);
+        (self.volume, self.shuffle, self.repeat) = (None, None, None);
     }
 }
 
-fn position(state: &Elsewhere, since: Instant) -> u64 {
-    let moved = match state.playing {
-        true => millis(since.elapsed()),
-        false => 0,
-    };
-    let at = state.position_ms + moved;
-    match state.song.duration_ms {
-        0 => at,
-        length => at.min(length),
+impl Foreseen {
+    fn holds(&self) -> bool {
+        self.at.elapsed() < ASKED_HOLD
     }
 }
 
 pub(crate) struct Stage {
+    /// Itself, for what it reads in the background.
+    itself: Weak<Self>,
+    runtime: tokio::runtime::Handle,
     /// The app.
     listener: Arc<dyn Listener>,
     /// What the phone's own player told last.
     shown: Arc<Mutex<Shown>>,
+    /// The way in to the phone's own player.
+    commands: UnboundedSender<Command>,
     taps: Arc<AtomicU64>,
     accounts: Arc<Accounts>,
-    /// Takes the orders to the account.
-    orders: UnboundedSender<(i64, Order)>,
+    outbox: Arc<Outbox>,
     state: Mutex<State>,
+    /// Held while the app is told something, so what is told last is also what is true last. It is
+    /// taken before `state`, and `state` before `shown`.
+    telling: Mutex<()>,
 }
 
 impl Stage {
     pub(super) fn new(
-        listener: Arc<dyn Listener>,
+        runtime: tokio::runtime::Handle,
+        (listener, outbox): (Arc<dyn Listener>, Arc<Outbox>),
         shown: Arc<Mutex<Shown>>,
+        commands: UnboundedSender<Command>,
         taps: Arc<AtomicU64>,
         accounts: Arc<Accounts>,
-        orders: UnboundedSender<(i64, Order)>,
-    ) -> Self {
-        Self {
+    ) -> Arc<Self> {
+        let stage = Arc::new_cyclic(|itself| Self {
+            itself: itself.clone(),
+            runtime,
             listener,
             shown,
+            commands,
             taps,
             accounts,
-            orders,
-            state: Mutex::new(State {
-                fresh: true,
-                ..State::default()
-            }),
-        }
+            outbox,
+            state: Mutex::default(),
+            telling: Mutex::default(),
+        });
+        stage.introduce(&stage.state());
+        stage
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn own(&self) -> (Playback, Queue, Option<i64>) {
-        let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+    fn telling(&self) -> MutexGuard<'_, ()> {
+        self.telling.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn own(&self) -> MutexGuard<'_, Shown> {
+        self.shown.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The player of this phone as the app shows it, with the number of the last tap that is over.
+    fn own_view(&self, state: &State) -> (Playback, Queue) {
+        let shown = self.own();
         let mut playback = shown.playback.clone();
         playback.count(shown.since.map_or(Duration::ZERO, |since| since.elapsed()));
-        (playback, shown.queue.clone(), shown.began)
+        playback.tap = playback.tap.max(state.tap);
+        (playback, shown.queue.clone())
     }
 
-    /// Takes in that the connection is a new one. A device that is paused then is not chosen any more once
-    /// the listener was away for [`ABSENT`], since they may be anywhere by now.
-    pub fn opened(&self) {
-        let mut state = self.state();
-        let away = state.left.take().map(|left| left.elapsed());
-        if away.is_some_and(|away| away >= ABSENT) {
-            (state.chosen, state.view) = (None, None);
-        }
-        state.fresh = true;
+    fn own_wants_play(&self) -> bool {
+        self.own().playback.wants_play()
     }
 
-    /// Takes in that the listener looks away from the app.
-    pub fn left(&self) {
-        self.state().left = Some(Instant::now());
-    }
-
-    /// Takes in what the last of the other devices plays. One that sets out to play while the phone is
-    /// silent is chosen by that.
-    pub fn found(&self, found: Option<Elsewhere>) {
-        let busy = self.own().0.wants_play();
-        let mut state = self.state();
-        let fresh = std::mem::take(&mut state.fresh);
-        let before = state.found.take();
-        let now = Instant::now();
-        if let Some(found) = &found {
-            let went_on = before
-                .as_ref()
-                .is_some_and(|(before, _)| before.playing && before.id == found.id);
-            let device = state.devices.iter().find(|device| device.id == found.id);
-            let device = device.cloned().unwrap_or_else(|| Device {
-                id: found.id,
-                name: found.device.clone(),
-                kind: String::new(),
-                about: None,
-            });
-            if found.playing && !busy && (fresh || !went_on) {
-                state.chosen = Some(device);
-            }
-        }
-        state.found = found.map(|found| (found, now));
-        self.follow(&mut state);
-        drop(state);
-        self.show();
-    }
-
-    /// Brings the view up to what the chosen device told, unless a song that was asked for is due.
-    fn follow(&self, state: &mut State) {
-        let Some(chosen) = &state.chosen else {
-            state.view = None;
-            return;
-        };
-        let theirs = state
-            .found
-            .as_ref()
-            .filter(|(found, _)| found.id == chosen.id);
-        match (theirs, &mut state.view) {
-            (Some((found, since)), Some(view)) => {
-                let waits = view.due.is_some_and(|due| Instant::now() < due);
-                let arrived = found.song.track == view.state.song.track && found.playing;
-                if !waits || arrived {
-                    *view = View {
-                        state: found.clone(),
-                        since: *since,
-                        ours: false,
-                        due: None,
-                    };
-                }
-            }
-            (Some((found, since)), None) => {
-                state.view = Some(View {
-                    state: found.clone(),
-                    since: *since,
-                    ours: false,
-                    due: None,
-                });
-            }
-            // its queue ran out, or it has not played yet
-            (None, Some(view)) if !view.ours && view.due.is_none() => {
-                view.state.position_ms = position(&view.state, view.since);
-                view.state.playing = false;
-            }
-            (None, _) => {}
-        }
-    }
-
-    /// Takes in which devices are connected. A chosen one that is gone gives the player back.
-    pub fn connected(&self, devices: Vec<Device>) {
-        let mut state = self.state();
-        let gone = state
-            .chosen
-            .as_ref()
-            .is_some_and(|chosen| devices.iter().all(|device| device.id != chosen.id));
-        state.devices = devices;
-        if gone {
-            state.chosen = None;
-            state.view = None;
-        }
-        drop(state);
-        if gone {
+    /// Follows the accounts of the phone, which decide what the other devices may play here.
+    pub(super) async fn follow_accounts(&self) {
+        let mut changes = self.accounts.changes();
+        while changes.changed().await.is_ok() {
+            self.introduce(&self.state());
             self.show();
         }
     }
 
-    pub fn devices(&self) -> Vec<DeviceRow> {
+    /// Tells the other devices of the accounts here and whether this phone has the music it told of last.
+    fn introduce(&self, state: &State) {
+        let logins = self.accounts.logins().into_iter();
+        let about = About {
+            logins: logins.map(|(_, login)| login).collect(),
+            listed: Vec::new(),
+            idle: !state.held,
+        };
+        self.outbox.about.send_if_modified(|told| {
+            let changed = *told != about;
+            *told = about;
+            changed
+        });
+    }
+
+    /// Takes in what plays or waits on this phone, which the others hear of while it has playback.
+    pub(super) fn plays(&self, now: Now) {
+        let mut state = self.state();
+        state.own = Some((now, Instant::now()));
+        self.pass_on(&state);
+    }
+
+    fn pass_on(&self, state: &State) {
+        if let Some(own) = state.own.as_ref().filter(|_| state.held) {
+            self.outbox.now.send_replace(own.clone());
+        }
+    }
+
+    /// Takes playback from every other device.
+    fn claim(&self, state: &mut State) {
+        state.held = true;
+        (state.took, state.contested) = (None, false);
+        (state.leaving, state.moving) = (false, None);
+        state.forget_foreseen();
+        self.introduce(state);
+        self.outbox.send(Errand::Take);
+        self.list(state);
+    }
+
+    /// Gives playback up, since another device has it or nothing is left to play here.
+    fn release(&self, state: &mut State) {
+        state.held = false;
+        (state.took, state.contested, state.starting) = (None, false, None);
+        self.introduce(state);
+        self.outbox.now.send_if_modified(|(now, since)| {
+            let told = *now != Now::Over;
+            (*now, *since) = (Now::Over, Instant::now());
+            told
+        });
+    }
+
+    /// Lets another device have playback, which silences the player here.
+    fn let_go(&self, state: &mut State) {
+        self.release(state);
+        // no other song follows here, and until the account knows that it hides a pause of the other device
+        self.outbox.now.send_if_modified(|(now, since)| {
+            *since = since.checked_sub(GAP).unwrap_or(*since);
+            *now == Now::Over
+        });
+        state.leaving = self.own_wants_play();
+        if state.leaving {
+            self.commands.send(Command::Aside).ok();
+        }
+    }
+
+    /// Takes in that the others were told that playback is here.
+    pub fn took(&self) {
+        let mut state = self.state();
+        if state.held {
+            state.took = Some(Instant::now());
+        }
+    }
+
+    /// Whether playback is here, so the others are still to be told of it.
+    pub fn holds(&self) -> bool {
+        self.state().held
+    }
+
+    /// Tells the listener that the other devices did not hear that playback is here now, in case one of them
+    /// still plays.
+    pub fn unheard(&self) {
         let state = self.state();
-        if state.devices.is_empty() {
-            return Vec::new();
-        }
-        let chosen = state.chosen.as_ref().map(|chosen| chosen.id);
-        let here = DeviceRow {
-            id: None,
-            name: String::new(),
-            kind: PlaybackDeviceKind::Phone,
-            current: chosen.is_none(),
-            pending: false,
-            reachable: true,
-            note: None,
-        };
-        let row = |device: &Device| {
-            let found = state.found.as_ref().map(|(found, _)| found);
-            let found = found.filter(|found| found.id == device.id);
-            DeviceRow {
-                id: Some(device.id),
-                name: account::called(&device.name).to_owned(),
-                kind: kind(device),
-                current: chosen == Some(device.id),
-                pending: false,
-                reachable: true,
-                note: found
-                    .is_some_and(|found| found.playing)
-                    .then_some(DeviceNote::Playing),
-            }
-        };
-        std::iter::once(here)
-            .chain(state.devices.iter().map(row))
-            .collect()
-    }
-
-    /// Whether the app shows another device, and whether that one plays.
-    pub fn away(&self) -> Option<bool> {
-        let state = self.state();
-        state.chosen.as_ref()?;
-        Some(state.view.as_ref().is_some_and(|view| view.state.playing))
-    }
-
-    /// Gives the player back to the phone.
-    pub fn come_back(&self) {
-        let mut state = self.state();
-        state.chosen = None;
-        state.view = None;
-        drop(state);
-        self.show();
-    }
-
-    /// Chooses the device `id`. Music that plays here goes on there, which the caller stops here when
-    /// this answers true. Without music the song on show stays, and plays there once it is asked to.
-    pub fn choose(&self, id: i64) -> bool {
-        let (own, queue, began) = self.own();
-        let mut state = self.state();
-        let Some(device) = state.devices.iter().find(|device| device.id == id).cloned() else {
-            return false;
-        };
-        let theirs = state
-            .found
-            .as_ref()
-            .is_some_and(|(found, _)| found.id == id);
-        let moves = own.wants_play();
-        state.chosen = Some(device.clone());
-        state.view = None;
-        if moves || !theirs {
-            state.view = own.track.as_ref().map(|track| View {
-                state: Elsewhere {
-                    id,
-                    song: song_of(track),
-                    device: device.name,
-                    position_ms: own.position_ms,
-                    playing: moves,
-                    next: queue
-                        .upcoming
-                        .iter()
-                        .map(|song| song_of(&song.track))
-                        .collect(),
-                    began,
-                    shuffle: false,
-                    repeat: repeat_there(own.repeat),
-                    volume: None,
-                    details: None,
-                },
-                since: Instant::now(),
-                ours: true,
-                due: None,
-            });
-        }
-        self.follow_choice(&mut state);
-        if moves {
-            self.hand_over(&mut state);
-        }
-        drop(state);
-        self.show();
-        moves
-    }
-
-    /// Fills the view of a device that was just chosen with what it plays, unless a song goes there.
-    fn follow_choice(&self, state: &mut State) {
-        if state.view.is_none() {
-            self.follow(state);
-        }
-    }
-
-    /// Gives the chosen device the song and the queue in the view, from where they are.
-    fn hand_over(&self, state: &mut State) {
-        let position_ms = state.position();
-        let Some(view) = &mut state.view else { return };
-        let songs = std::iter::once(&view.state.song)
-            .chain(view.state.next.iter().take(AHEAD))
-            .cloned()
-            .collect();
-        view.ours = false;
-        view.due = Some(Instant::now() + PATIENCE);
-        view.state.playing = true;
-        view.state.position_ms = position_ms;
-        view.since = Instant::now();
-        let order = Order::Start {
-            songs,
-            index: 0,
-            position_ms,
-            shuffled: false,
-            began: view.state.began,
-            state: None,
-        };
-        self.orders.send((view.state.id, order)).ok();
-    }
-
-    /// Has the chosen device play at `percent` of its volume.
-    pub fn set_volume(&self, percent: u8) {
-        let mut state = self.state();
-        let Some(id) = state.chosen.as_ref().map(|device| device.id) else {
+        let there = state.told.as_ref().map(|(there, _)| there);
+        let there = there.filter(|there| state.held && there.state.playing);
+        let Some(device) = there.map(|there| there.device.name.clone()) else {
             return;
         };
-        let order = Order::Volume { percent };
-        let at = state.position();
-        foresee(&mut state, id, &order, at);
-        self.orders.send((id, order)).ok();
+        drop(state);
+        self.listener.problem(Problem::DeviceLost { device });
+    }
+
+    /// Takes in that another device has playback now. It says so of one that took it just before this phone
+    /// did as well, so that is settled by which of them plays on.
+    pub fn taken(&self) {
+        let mut state = self.state();
+        if !state.held {
+            return;
+        }
+        if state.took.is_none() {
+            state.contested = true;
+            return;
+        }
+        self.let_go(&mut state);
         drop(state);
         self.show();
     }
 
-    /// An order did not reach the device, so the phone has its own player again.
-    pub fn lost(&self) {
-        let name = self.state().chosen.as_ref().map(|device| {
-            let name = account::called(&device.name);
-            name.to_owned()
-        });
-        self.come_back();
-        if let Some(device) = name {
+    /// Takes in that the connection is a new one.
+    pub fn opened(&self) {
+        let mut state = self.state();
+        (state.fresh, state.knows_devices) = (true, false);
+        state.looked_up.clear();
+        if state.held && state.took.is_none() {
+            // nobody heard of it over the last one
+            self.outbox.send(Errand::Take);
+        }
+    }
+
+    /// Takes in what the last of the other devices plays or paused.
+    pub fn found(&self, found: Option<Elsewhere>) {
+        let mut state = self.state();
+        let fresh = std::mem::take(&mut state.fresh);
+        let there = found.as_ref().map(There::new);
+        if let (Some(found), Some(there)) = (&found, &there) {
+            self.arrived(&mut state, found);
+            self.make_way(&mut state, found, fresh);
+            self.meet(there);
+        }
+        state.told = there.zip(Some(found.and_then(|found| found.volume)));
+        state.settle();
+        self.adopt(&mut state);
+        self.look_up(&mut state);
+        drop(state);
+        self.show();
+    }
+
+    /// Takes in that music that was sent to a device plays there, which pauses the one it came from. An older
+    /// app does not have the others pause by itself.
+    fn arrived(&self, state: &mut State, found: &Elsewhere) {
+        let came = state
+            .moving
+            .take_if(|moving| moving.to == found.id && (found.playing || !moving.playing));
+        let Some(came) = came else { return };
+        let old = state
+            .companion(found.id)
+            .is_some_and(|companion| companion.about.is_none());
+        match came.from {
+            None if state.held => self.let_go(state),
+            Some(from) if old => self.outbox.send(Errand::Order(from, Order::Pause)),
+            _ => {}
+        }
+    }
+
+    /// Lets go of playback for a device that set out to play while this phone was silent. While it plays, only
+    /// one that did so later without a word does that, as when neither had a connection.
+    fn make_way(&self, state: &mut State, found: &Elsewhere, fresh: bool) {
+        let play = found.playing.then(|| (found.id, found.song.track.clone()));
+        let set_out = play.is_some() && play != state.playing_there;
+        state.playing_there = play;
+        if !state.held || !set_out {
+            return;
+        }
+        let gives_way = match self.own_wants_play() {
+            true => fresh && state.took.is_some_and(|took| took.elapsed() >= QUIET_BY),
+            false => state.starting.is_none(),
+        };
+        if gives_way {
+            self.let_go(state);
+        }
+    }
+
+    /// Keeps the songs another device told of, unless the phone knows more of them already.
+    fn meet(&self, there: &There) {
+        let slug = self
+            .accounts
+            .slot_for(there.login.as_ref(), &there.provider);
+        let Some(slug) = slug else { return };
+        let songs = there.tracks.iter();
+        let news = songs.filter(|(id, _)| self.track(&slug, id).is_none());
+        let news = news.map(|(_, track)| track.clone()).collect();
+        self.accounts.remember(&slug, news);
+    }
+
+    fn track(&self, slug: &str, id: &str) -> Option<music::Track> {
+        let known = self.accounts.pooled(slug, &[id.to_owned()]);
+        known.into_iter().next()
+    }
+
+    /// Takes in which other devices are connected.
+    pub fn connected(&self, devices: Vec<Device>) {
+        let mut state = self.state();
+        let gone = |moving: &mut Moving| devices.iter().all(|device| device.id != moving.to);
+        let lost = state.moving.take_if(gone);
+        let lost = lost.and_then(|moving| state.companion(moving.to));
+        let lost = lost.map(|companion| companion.device.name.clone());
+        state.companions = devices.iter().map(Companion::new).collect();
+        state.knows_devices = true;
+        self.adopt(&mut state);
+        self.look_up(&mut state);
+        drop(state);
+        self.show();
+        if let Some(device) = lost {
             self.listener.problem(Problem::DeviceLost { device });
         }
     }
 
-    /// Has the clock of the app go on, which stops for a song it hears nothing of.
-    pub fn tick(&self) {
+    /// Forgets every other device, since nobody is signed in any more.
+    pub fn forget(&self) {
         let mut state = self.state();
-        if state
-            .view
-            .as_ref()
-            .is_some_and(|view| view.due.is_some_and(|due| due <= Instant::now()))
-        {
-            // the song never came, so what the device told last counts
-            if let Some(view) = &mut state.view {
-                view.due = None;
-            }
-            self.follow(&mut state);
-            drop(state);
-            return self.show();
-        }
-        let told = state
-            .view
-            .as_ref()
-            .filter(|view| view.state.playing && view.due.is_none());
-        let told = told.map(|view| (state.position(), view.state.song.duration_ms));
+        state.companions.clear();
+        (state.told, state.moving) = (None, None);
+        state.forget_foreseen();
         drop(state);
-        if let Some((position, duration)) = told {
-            self.listener.progress(position, duration);
+        self.show();
+    }
+
+    /// Keeps what a device that is gone or was opened anew left paused, so the listener goes on with it here.
+    /// Every connected app does so, and the one where play is pressed takes it.
+    fn adopt(&self, state: &mut State) {
+        let Some((there, _)) = &state.told else {
+            return;
+        };
+        let left = state.knows_devices && state.is_left(there);
+        if !left || state.held || state.moving.is_some() || self.own_wants_play() {
+            return;
+        }
+        let slug = self
+            .accounts
+            .slot_for(there.login.as_ref(), &there.provider);
+        let Some(slug) = slug.filter(|_| there.state.track.is_some()) else {
+            return;
+        };
+        let key = (there.id, there.title.clone(), there.state.position);
+        if state.adopted.as_ref() == Some(&key) {
+            return;
+        }
+        let handed = Handed {
+            songs: self.known(&slug, &there.state),
+            state: there.state.clone(),
+            began: there.began,
+            takes: false,
+            slug,
+        };
+        state.adopted = Some(key);
+        self.commands.send(Command::Receive(Box::new(handed))).ok();
+    }
+
+    /// The songs of `state` that the phone knows, by their id.
+    fn known(&self, slug: &str, state: &Snapshot) -> HashMap<String, music::Track> {
+        let ids: Vec<_> = state.tracks().map(|row| row.id.clone()).collect();
+        let known = self.accounts.pooled(slug, &ids).into_iter();
+        known
+            .filter_map(|track| Some((track.provider_id()?.to_owned(), track)))
+            .collect()
+    }
+
+    /// The device on the stage in place of the phone. It has playback, and its music is from an account here.
+    fn away(&self, state: &State) -> Option<Away> {
+        let (companion, there) = state.playing_elsewhere()?;
+        there.state.track.as_ref()?;
+        let slug = self
+            .accounts
+            .slot_for(there.login.as_ref(), &there.provider)?;
+        Some(Away {
+            companion: companion.clone(),
+            there,
+            slug,
+        })
+    }
+
+    /// The device that plays music of an account that is not signed in here, so the phone neither shows nor
+    /// controls it.
+    fn outside(&self, state: &State) -> Option<There> {
+        let (_, there) = state.playing_elsewhere()?;
+        (there.state.playing && self.away(state).is_none()).then_some(there)
+    }
+
+    /// Whether the app shows another device.
+    pub fn is_away(&self) -> bool {
+        self.away(&self.state()).is_some()
+    }
+
+    /// The song another device plays or paused and the account here it is from.
+    pub fn song(&self) -> Option<(String, TrackId)> {
+        let away = self.away(&self.state())?;
+        let id = current_id(&away.there.state)?.to_owned();
+        Some((away.slug, TrackId::Provider(id)))
+    }
+
+    /// What a move takes along. `None` while there is no music, or when it only plays where it is.
+    fn music(&self, state: &State) -> Option<Music> {
+        let elsewhere = match self.away(state) {
+            Some(away) => Some((away.there, away.slug)),
+            None => self.outside(state).map(|there| {
+                let provider = there.provider.clone();
+                (there, provider)
+            }),
+        };
+        if let Some((there, provider)) = elsewhere {
+            return there.state.track.is_some().then_some(Music {
+                source: Some(there.id),
+                login: there.login,
+                provider,
+                state: there.state,
+                began: there.began,
+            });
+        }
+        let line = self.own().line.clone()?;
+        Some(Music {
+            source: None,
+            login: self.accounts.login(&line.slug),
+            provider: line.slug,
+            state: line.state,
+            began: line.began,
+        })
+    }
+
+    /// Whether music of `login` plays here, or of the service `provider` when an older app does not say whose
+    /// it is.
+    fn access(&self, login: Option<&Login>, provider: &str) -> Access {
+        match login {
+            Some(login) => {
+                let logins = self.accounts.logins();
+                sonora::access(logins.iter().map(|(_, own)| own), login)
+            }
+            None => match self.accounts.slot_for(None, provider) {
+                Some(_) => Access::Granted,
+                None => Access::SignedOut,
+            },
         }
     }
 
-    /// What the chosen device plays, as the player shows it, with the number of the last tap.
-    fn view(&self) -> Option<(Playback, Queue)> {
-        let own = self.own().0;
-        let state = self.state();
-        let chosen = state.chosen.as_ref()?;
+    fn note(&self, access: Access, login: Option<&Login>) -> Option<DeviceNote> {
+        let service = self.accounts.service_name(&login?.provider)?.to_owned();
+        match access {
+            Access::Granted => None,
+            Access::SignedOut => Some(DeviceNote::SignedOut { service }),
+            Access::OtherAccount => Some(DeviceNote::OtherAccount { service }),
+        }
+    }
+
+    /// The device list: this phone and the listener's other apps. Empty while there is nothing besides this
+    /// phone to choose.
+    fn rows(&self, state: &State) -> Vec<DeviceRow> {
+        if state.companions.is_empty() {
+            return Vec::new();
+        }
+        let away = self.away(state).map(|away| away.there);
+        let current = away.or_else(|| self.outside(state));
+        let music = self.music(state);
+        let login = music.as_ref().and_then(|music| music.login.as_ref());
+        let access_here = match (&current, &music) {
+            (None, _) => Access::Granted,
+            (Some(_), Some(music)) => self.access(login, &music.provider),
+            (Some(_), None) => Access::SignedOut,
+        };
+        let here = DeviceRow {
+            id: None,
+            name: String::new(),
+            kind: PlaybackDeviceKind::Phone,
+            current: current.is_none(),
+            pending: false,
+            reachable: access_here == Access::Granted,
+            note: match current.is_some() && music.is_none() {
+                true => Some(DeviceNote::Fixed),
+                false => self.note(access_here, login),
+            },
+        };
+        let own = self.own();
+        let fixed = current.is_none() && own.playback.track.is_some() && own.line.is_none();
+        drop(own);
+        let row = |companion: &Companion| {
+            let there = current.as_ref().filter(|there| there.id == companion.id);
+            let access = match (there, login) {
+                // it is there already, and showing it here takes the same account here
+                (Some(_), _) => access_here,
+                (None, Some(login)) => companion.access(login),
+                (None, None) => Access::Granted,
+            };
+            let note = match there {
+                Some(there) if there.state.playing => Some(DeviceNote::Playing),
+                None if fixed => Some(DeviceNote::Fixed),
+                _ => self.note(access, login),
+            };
+            DeviceRow {
+                id: Some(companion.id),
+                name: companion.device.name.clone(),
+                kind: PlaybackDevice::from(&companion.device).kind,
+                current: there.is_some(),
+                pending: (state.moving.as_ref()).is_some_and(|moving| moving.to == companion.id),
+                reachable: music.is_some() && access == Access::Granted,
+                note,
+            }
+        };
+        std::iter::once(here)
+            .chain(state.companions.iter().map(row))
+            .collect()
+    }
+
+    /// Has the app read the device list again when anything in it changed.
+    fn list(&self, state: &State) {
+        let rows = self.rows(state);
+        self.outbox.rows.send_if_modified(|told| {
+            let changed = *told != rows;
+            *told = rows;
+            changed
+        });
+    }
+
+    pub fn devices(&self) -> Vec<DeviceRow> {
+        self.rows(&self.state())
+    }
+
+    /// Has the device `id` go on with the music, whether that is here or on another device. Playback counts as
+    /// on its way until it is heard of there.
+    fn send_to(&self, id: i64) {
+        let mut state = self.state();
+        let Some(music) = self.music(&state) else {
+            return;
+        };
+        let login = music.login.clone();
+        let granted = state.companion(id).is_some_and(|companion| {
+            let access = login.as_ref().map(|login| companion.access(login));
+            access.is_none_or(|access| access == Access::Granted)
+        });
+        if music.source == Some(id) || !granted {
+            return;
+        }
+        let start = Start {
+            state: Arc::new(music.state.handed_over()),
+            preserve_queue: true,
+            restart: true,
+        };
+        let there = state.told.as_ref().map(|(there, _)| &there.tracks);
+        let there = there.filter(|_| music.source.is_some());
+        let song = |id: &str| {
+            let track = self.track(&music.provider, id);
+            let track = track.or_else(|| there?.get(id).cloned())?;
+            Some(account::song(&music.provider, &track))
+        };
+        let order = sonora::hand_over(&start, login, music.began, song);
+        self.outbox.send(Errand::Order(id, order));
+        state.moving = Some(Moving {
+            to: id,
+            playing: music.state.playing,
+            from: music.source,
+            until: Instant::now() + PATIENCE,
+        });
+        drop(state);
+        self.show();
+    }
+
+    /// Takes the music of another device over with its whole queue, for the player here to go on with. Nothing
+    /// when playback is here already or this phone cannot play it.
+    fn bring_here(&self) -> Option<Handed> {
+        let mut state = self.state();
+        let music = self.music(&state)?;
+        music.source?;
+        let slug = self
+            .accounts
+            .slot_for(music.login.as_ref(), &music.provider)?;
+        let mut position = (*music.state).clone();
+        position.position = position.live_position();
+        position.stamp = Some(SystemTime::now());
+        let handed = Handed {
+            songs: self.known(&slug, &position),
+            state: Arc::new(position),
+            began: music.began,
+            takes: true,
+            slug,
+        };
+        self.expect(&mut state);
+        Some(handed)
+    }
+
+    /// Takes playback for music that another device had, which the player here has yet to load.
+    fn expect(&self, state: &mut State) {
+        self.claim(state);
+        state.starting = Some(Instant::now() + PATIENCE);
+    }
+
+    /// Sets the volume of the device on the stage, in percent.
+    pub fn set_volume(&self, percent: u8) {
+        let mut state = self.state();
+        let Some(away) = self.away(&state) else {
+            return;
+        };
+        state.volume = Some(Held::new(&away.there.device.id, percent));
+        self.outbox
+            .send(Errand::Order(away.there.id, Order::Volume { percent }));
+        drop(state);
+        self.show();
+    }
+
+    /// Takes in that an order did not reach the device `id`, which is not connected any more. What it had
+    /// goes on here.
+    pub fn lost(&self, id: i64) {
+        let mut state = self.state();
+        let name = state.companion(id).map(|own| own.device.name.clone());
+        let moving = state.moving.take_if(|moving| moving.to == id).is_some();
+        let shown = self.away(&state).is_some_and(|away| away.there.id == id);
+        state.companions.retain(|companion| companion.id != id);
+        if shown {
+            state.forget_foreseen();
+            if let Some((there, _)) = &mut state.told {
+                logic::connect::hold_playing(&mut there.state, false);
+            }
+        }
+        self.adopt(&mut state);
+        drop(state);
+        self.show();
+        if let Some(device) = name.filter(|_| moving || shown) {
+            self.listener.problem(Problem::DeviceLost { device });
+        }
+    }
+
+    /// Has the clock of the app go on, which hears nothing of the time that passes on another device, and
+    /// takes back what a device ignored.
+    pub fn tick(&self) {
+        let telling = self.telling();
+        let mut state = self.state();
+        let name = |state: &State, id: i64| {
+            state
+                .companion(id)
+                .map(|companion| companion.device.name.clone())
+        };
+        let mut lost = None;
+        if let Some(moving) = state
+            .moving
+            .take_if(|moving| moving.until <= Instant::now())
+        {
+            lost = name(&state, moving.to);
+        }
+        let late = state.starting.take_if(|until| *until <= Instant::now());
+        // what was sent here never loaded
+        let empty = late.is_some() && self.own().playback.track.is_none();
+        if empty {
+            self.release(&mut state);
+        }
+        let shown = self.away(&state).map(|away| away.there.id);
+        let (over, ignored) = state.run_out();
+        if ignored && let Some(id) = shown {
+            lost = name(&state, id);
+        }
+        // both set out to play at once, and the other one was the later
+        let quiet_by = state.took.is_some_and(|took| took.elapsed() >= QUIET_BY);
+        let settled = quiet_by && std::mem::take(&mut state.contested);
+        let gives_way = settled && state.playing_there.is_some();
+        if gives_way {
+            self.let_go(&mut state);
+        }
+        if over || empty || gives_way || lost.is_some() {
+            drop((state, telling));
+            self.show();
+            if let Some(device) = lost {
+                self.listener.problem(Problem::DeviceLost { device });
+            }
+            return;
+        }
+        let loads = state.foreseen.as_ref();
+        let loads = loads.is_some_and(|asked| asked.shift.new_track);
+        let away = self.away(&state).filter(|_| !loads);
+        drop(state);
+        if let Some(there) = away
+            .map(|away| away.there)
+            .filter(|there| there.state.playing)
+        {
+            let state = &there.state;
+            self.listener
+                .progress(millis(state.live_position()), millis(state.duration));
+        }
+    }
+
+    /// The player and the queue of the device on the stage as the app shows them.
+    fn view(&self, state: &mut State) -> Option<(Playback, Queue)> {
+        let Away {
+            companion,
+            there,
+            slug,
+        } = self.away(state)?;
+        let now = &there.state;
+        let own = self.own();
         let mut playback = Playback {
-            autoplay: own.autoplay,
+            autoplay: own.playback.autoplay,
             tap: self.taps.load(Ordering::Relaxed),
-            away: Some(AwayDevice {
-                id: chosen.id,
-                kind: kind(chosen),
-                name: account::called(&chosen.name).to_owned(),
-                volume: state.view.as_ref().and_then(|view| view.state.volume),
-            }),
             ..Playback::default()
         };
-        let Some(view) = &state.view else {
-            return Some((playback, Queue::default()));
-        };
-        let there = &view.state;
-        let slug = self.accounts.slug_like(&there.song.provider);
-        let slug = slug.unwrap_or_else(|| there.song.provider.clone());
+        drop(own);
+        let row = now.track.as_ref()?;
+        let current = self.track(&slug, &row.id);
+        let current = current.or_else(|| there.tracks.get(&row.id).cloned());
+        let source = now.context.as_ref().map(|context| {
+            let name = match context {
+                Collection::Playlist(id) => state.names.get(&(slug.clone(), id.clone())).cloned(),
+                _ => None,
+            };
+            handed::called(context, now, current.as_ref(), name)
+        });
         let copier = self.accounts.copier(&slug);
-        let track = copier.track(&account::track(&there.song));
-        playback.position_ms = state.position();
-        playback.duration_ms = there.song.duration_ms;
-        playback.status = match (there.playing, view.due) {
-            (true, Some(_)) => Status::Loading,
-            (true, None) => Status::Playing,
+        let track = current.map(|track| copier.track(&track));
+        let duration = match now.duration.is_zero() {
+            true => track.as_ref().map_or(0, |track| track.duration_ms),
+            false => millis(now.duration),
+        };
+        let loads = state
+            .foreseen
+            .as_ref()
+            .is_some_and(|asked| asked.holds() && asked.shift.new_track);
+        let old = companion.about.is_none();
+        let repeat = repeated(now.repeat.unwrap_or(music::connect::Repeat::Off));
+        playback.status = match (now.playing, loads) {
+            (true, true) => Status::Loading,
+            (true, false) => Status::Playing,
             (false, _) => Status::Paused,
         };
-        playback.shuffle = there.shuffle;
-        playback.repeat = repeat_here(there.repeat);
-        playback.has_next = true;
-        playback.has_previous = true;
-        playback.track = Some(track.clone());
-        let upcoming = there.next.iter().enumerate();
-        let queue = Queue {
-            current: Some(track),
-            upcoming: upcoming
-                .map(|(place, song)| Queued {
-                    uid: format!("{place} {}", song.track),
-                    track: copier.track(&account::track(song)),
-                    reason: QueuedAs::Context,
-                })
-                .collect(),
-            ..Queue::default()
+        playback.origin = source.clone().filter(|_| !row.queued);
+        playback.duration_ms = duration;
+        playback.position_ms = match duration {
+            0 => millis(now.live_position()),
+            duration => millis(now.live_position()).min(duration),
         };
+        playback.shuffle = now.shuffle.is_some_and(Shuffle::shuffles);
+        playback.repeat = repeat;
+        playback.has_next = !now.upcoming.is_empty() || repeat == super::Repeat::All;
+        // an older app does not say what it played before
+        playback.has_previous = !now.previous.is_empty() || old;
+        playback.track = track.clone();
+        let volume = state.told.as_ref().and_then(|(_, volume)| *volume);
+        let held = state.volume.as_ref();
+        let held = held.filter(|held| held.holds(&there.device.id));
+        playback.away = Some(AwayDevice {
+            id: companion.id,
+            name: companion.device.name.clone(),
+            kind: PlaybackDevice::from(&companion.device).kind,
+            volume: held.map(|held| held.value).or(volume),
+        });
+        let listed = |rows: &[QueuedTrack]| -> Vec<Queued> {
+            let songs = rows.iter().enumerate();
+            songs
+                .filter_map(|(place, row)| {
+                    let track = self.track(&slug, &row.id)?;
+                    Some(Queued {
+                        uid: occurrence(place, row),
+                        track: copier.track(&track),
+                        reason: match QueueKind::of(row) {
+                            QueueKind::Queued => QueuedAs::Asked,
+                            QueueKind::Suggested => QueuedAs::Similar,
+                            _ => QueuedAs::Context,
+                        },
+                    })
+                })
+                .collect()
+        };
+        let queue = Queue {
+            past: listed(&now.previous),
+            current: track,
+            upcoming: listed(&now.upcoming),
+            source,
+        };
+        state.listed = queue.upcoming.iter().map(|song| song.uid.clone()).collect();
         Some((playback, queue))
     }
 
-    /// Tells the app what is on the stage.
-    fn show(&self) {
-        let (playback, queue) = self.view().unwrap_or_else(|| {
-            let (mut playback, queue, _) = self.own();
-            // The app waits for the number of its last tap, which another device took.
-            playback.tap = self.taps.load(Ordering::Relaxed);
-            (playback, queue)
+    /// Reads the songs on the stage that no device told of and what their playlist is called, and shows them
+    /// once they are there.
+    fn look_up(&self, state: &mut State) {
+        let Some(Away { there, slug, .. }) = self.away(state) else {
+            return;
+        };
+        let mut ids: Vec<String> = Vec::new();
+        for row in there.state.tracks() {
+            // no device tells the covers of a listener's own server
+            let known = self.track(&slug, &row.id);
+            if known.is_none_or(|track| track.cover.is_none())
+                && state.looked_up.insert((slug.clone(), row.id.clone()))
+            {
+                ids.push(row.id.clone());
+            }
+        }
+        let playlist = match &there.state.context {
+            Some(Collection::Playlist(id)) => Some(id.clone()),
+            _ => None,
+        };
+        let playlist = playlist.filter(|id| {
+            !state.names.contains_key(&(slug.clone(), id.clone()))
+                && state.looked_up.insert((slug.clone(), format!("list {id}")))
         });
+        let Some(stage) = self.itself.upgrade() else {
+            return;
+        };
+        if ids.is_empty() && playlist.is_none() {
+            return;
+        }
+        self.runtime.spawn(async move {
+            let read = crate::guard::caught(async {
+                let signed = timeout(PATIENCE, stage.accounts.arrived(&slug)).await??;
+                if !ids.is_empty() {
+                    let songs = signed.api.tracks_by_id(&ids).await?;
+                    stage
+                        .accounts
+                        .remember(&slug, songs.into_values().collect());
+                    stage.show();
+                }
+                if let Some(id) = playlist {
+                    let name = signed.api.playlist(&id).await?.playlist.name;
+                    stage.state().names.insert((slug, id), name);
+                    stage.show();
+                }
+                Ok(())
+            });
+            if let Err(error) = read.await {
+                log::warn!("connect: cannot read what another device plays: {error:#}");
+            }
+        });
+    }
+
+    /// Tells the app what is on the stage and which devices there are.
+    fn show(&self) {
+        let _telling = self.telling();
+        self.present(self.state());
+    }
+
+    /// Does the work of [`Self::show`] for whoever holds `telling`.
+    fn present(&self, mut state: MutexGuard<'_, State>) {
+        let view = self.view(&mut state);
+        state.shows_away = view.is_some();
+        let (playback, queue) = view.unwrap_or_else(|| self.own_view(&state));
+        self.list(&state);
+        drop(state);
         self.listener.playback(playback);
         self.listener.queue(queue);
     }
 
-    pub fn playback(&self) -> Option<Playback> {
-        self.view().map(|(playback, _)| playback)
-    }
-
-    pub fn queue(&self) -> Option<Queue> {
-        self.view().map(|(_, queue)| queue)
-    }
-
-    /// Sends `command` to the chosen device and shows what it leads to. Answers false for one that is
-    /// about the phone's own player, or while that is on the stage.
-    pub fn takes(&self, command: &Command) -> bool {
-        let taken = self.pass(command);
-        if taken {
-            self.show();
-        }
-        taken
-    }
-
-    fn pass(&self, command: &Command) -> bool {
+    /// The player on the stage and its queue.
+    pub fn now(&self) -> (Playback, Queue) {
         let mut state = self.state();
-        let Some(id) = state.chosen.as_ref().map(|device| device.id) else {
+        self.view(&mut state)
+            .unwrap_or_else(|| self.own_view(&state))
+    }
+
+    /// Sends `command` to the device on the stage and shows what it leads to. Answers false for one that the
+    /// phone's own player carries out.
+    pub fn takes(&self, command: &Command) -> bool {
+        let mut state = self.state();
+        self.call_off(&mut state, command);
+        let Some(away) = self.away(&state) else {
             return false;
         };
-        let at = state.position();
-        if state.view.as_ref().is_some_and(|view| view.ours) {
-            match command {
-                Command::Toggle | Command::Resume => {
-                    self.hand_over(&mut state);
-                    return true;
-                }
-                Command::Seek(to) => {
-                    if let Some(view) = &mut state.view {
-                        view.state.position_ms = millis(*to);
-                    }
-                    return true;
-                }
-                _ => {}
-            }
+        if !self.pass(&mut state, &away, command) {
+            return false;
         }
-        let playing = state.view.as_ref().is_some_and(|view| view.state.playing);
-        let command = match command {
-            Command::Toggle if playing => &Command::Pause,
-            Command::Toggle => &Command::Resume,
-            command => command,
-        };
-        let Some(order) = order(command, state.view.as_ref()) else {
-            // nothing else of the player is about its own song while another one is on the stage
-            return matches!(
-                command,
-                Command::Jump(_) | Command::Remove(_) | Command::Move(..) | Command::PutBack(_)
-            );
-        };
-        foresee(&mut state, id, &order, at);
-        self.orders.send((id, order)).ok();
+        state.tap = self.taps.fetch_add(1, Ordering::Relaxed) + 1;
+        self.look_up(&mut state);
+        drop(state);
+        self.show();
         true
     }
-}
 
-/// What `command` is for the device in `view`, or nothing when it is not about that.
-fn order(command: &Command, view: Option<&View>) -> Option<Order> {
-    let next = view.map(|view| &view.state.next);
-    // A uid of the queue shown here starts with its place.
-    let placed = |uid: &str| {
-        let place: usize = uid.split(' ').next()?.parse().ok()?;
-        Some((place, next?.get(place)?.track.clone()))
-    };
-    let songs = |slug: &str, tracks: &[music::Track]| -> Vec<Song> {
-        tracks
+    /// Has music that is on its way to a device wait there when the listener pauses it.
+    fn call_off(&self, state: &mut State, command: &Command) {
+        let playing = match self.away(state) {
+            Some(away) => away.there.state.playing,
+            None => self.own_wants_play(),
+        };
+        let pauses = match command {
+            Command::Pause => true,
+            Command::Toggle => playing,
+            _ => false,
+        };
+        if let Some(moving) = state.moving.as_mut().filter(|_| pauses) {
+            moving.playing = false;
+            self.outbox.send(Errand::Order(moving.to, Order::Pause));
+        }
+    }
+
+    fn pass(&self, state: &mut State, away: &Away, command: &Command) -> bool {
+        let now = &away.there.state;
+        let send = |order| self.outbox.send(Errand::Order(away.there.id, order));
+        let at = |uid: &str, rows: &[QueuedTrack]| {
+            let mut rows = rows.iter().enumerate();
+            rows.position(|(place, row)| occurrence(place, row) == uid)
+        };
+        let named = |row: &QueuedTrack| (!row.uid.is_empty()).then(|| row.uid.clone());
+        match command {
+            Command::Toggle => {
+                return self.pass(
+                    state,
+                    away,
+                    match now.playing {
+                        true => &Command::Pause,
+                        false => &Command::Resume,
+                    },
+                );
+            }
+            Command::Pause | Command::Resume => {
+                let playing = matches!(command, Command::Resume);
+                let position = now.live_position();
+                state.playing = Some(Held::new(&away.there.device.id, (playing, position)));
+                send(match playing {
+                    true => Order::Resume,
+                    false => Order::Pause,
+                });
+            }
+            Command::Next => {
+                send(Order::Next);
+                state.foresee(Shifting::Skip, skipped_forward(now));
+            }
+            Command::Previous => {
+                send(Order::Previous);
+                let back = skipped_back(now).filter(|_| now.live_position() <= RESTART_AFTER);
+                match back {
+                    Some(back) => state.foresee(Shifting::Skip, Some(back)),
+                    None => state.foresee(Shifting::Seek, Some(seeked(now, Duration::ZERO))),
+                }
+            }
+            Command::StepBack => {
+                let last = now.previous.last();
+                match last.filter(|row| !row.uid.is_empty()) {
+                    Some(row) => {
+                        let order = sonora::jump(now, |other| other.uid == row.uid);
+                        order.into_iter().for_each(send);
+                        state.foresee(Shifting::Play, jumped(now, row, false));
+                    }
+                    None => {
+                        send(Order::Previous);
+                        state.foresee(Shifting::Skip, skipped_back(now));
+                    }
+                }
+            }
+            Command::Seek(to) => {
+                send(Order::Seek {
+                    position_ms: millis(*to),
+                });
+                state.foresee(Shifting::Seek, Some(seeked(now, *to)));
+            }
+            Command::Shuffle(on) => {
+                state.shuffle = Some(Held::new(&away.there.device.id, (*on).into()));
+                send(Order::Shuffle { on: *on });
+            }
+            Command::Repeat(repeat) => {
+                let repeat = connected(*repeat);
+                state.repeat = Some(Held::new(&away.there.device.id, repeat));
+                send(Order::Repeat {
+                    repeat: sonora::repeat_there(repeat),
+                });
+            }
+            Command::Jump(uid) => {
+                let ahead = at(uid, &now.upcoming);
+                let row = match ahead {
+                    Some(place) => &now.upcoming[place],
+                    None => match at(uid, &now.previous) {
+                        Some(place) => &now.previous[place],
+                        None => return true,
+                    },
+                };
+                send(Order::Jump {
+                    // a song played before has no place, so it is only found by its uid
+                    place: ahead.unwrap_or(usize::MAX),
+                    track: row.id.clone(),
+                    uid: named(row),
+                });
+                state.foresee(Shifting::Play, jumped(now, row, ahead.is_some()));
+            }
+            Command::Remove(uid) => {
+                let mut upcoming = now.upcoming.clone();
+                let Some(place) = at(uid, &upcoming) else {
+                    return true;
+                };
+                let row = upcoming.remove(place);
+                send(Order::Remove {
+                    place,
+                    track: row.id.clone(),
+                    uid: named(&row),
+                });
+                state.edit(now, upcoming);
+            }
+            Command::Move(from, gap) => {
+                // songs that are not known yet are not in the list the app counts in
+                let place = |listed: usize| at(state.listed.get(listed)?, &now.upcoming);
+                let Some(from) = place(*from) else {
+                    return true;
+                };
+                let last = state.listed.len().checked_sub(1).and_then(place);
+                let gap = place(*gap).or_else(|| Some(last? + 1));
+                let gap = gap.unwrap_or(now.upcoming.len());
+                let mut upcoming = now.upcoming.clone();
+                let row = upcoming.remove(from);
+                send(Order::Move {
+                    from,
+                    gap,
+                    track: row.id.clone(),
+                    uid: named(&row),
+                });
+                upcoming.insert(gap_target(from, gap, now.upcoming.len()), row);
+                state.edit(now, upcoming);
+            }
+            Command::ClearUpcoming => {
+                send(Order::Clear);
+                // similar songs stay, as they do in the queue there
+                let rows = now.upcoming.iter().filter(|row| row.suggested);
+                state.edit(now, rows.cloned().collect());
+            }
+            Command::Place {
+                slug,
+                tracks,
+                placement,
+                ..
+            } => self.queue_there(state, away, slug, tracks, *placement),
+            Command::Complete { slug, rest, .. } => {
+                if !std::mem::take(&mut state.completes) {
+                    self.queue_there(state, away, slug, rest, QueuePlacement::Last);
+                }
+            }
+            Command::Play {
+                slug,
+                tracks,
+                index,
+                origin,
+            } => {
+                let start = (tracks.as_slice(), *index, origin.clone(), None);
+                return self.start_there(state, away, slug, start, None);
+            }
+            Command::PlayAny {
+                slug,
+                tracks,
+                origin,
+                shuffled,
+                opener,
+            } => {
+                let shuffles = *shuffled || now.shuffle.is_some_and(Shuffle::shuffles);
+                let opener = opener
+                    .or_else(|| logic::queue::opener(tracks, shuffles, |track| track.playable));
+                let start = (
+                    tracks.as_slice(),
+                    opener.unwrap_or_default(),
+                    origin.clone(),
+                    None,
+                );
+                return self.start_there(state, away, slug, start, shuffled.then_some(true));
+            }
+            Command::Radio(tuned) => {
+                let origin = Some(tuned.origin.clone());
+                let start = (tuned.opener.as_slice(), 0, origin, tuned.station.clone());
+                return self.start_there(state, away, &tuned.slug, start, None);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Has the device in `away` start new music, and shows it there. Answers false when it only plays here,
+    /// which has this phone take playback for it.
+    fn start_there(
+        &self,
+        state: &mut State,
+        away: &Away,
+        slug: &str,
+        (tracks, index, origin, station): Plan<'_>,
+        shuffled: Option<bool>,
+    ) -> bool {
+        let login = self.accounts.login(slug);
+        let login = login.filter(|login| away.companion.access(login) == Access::Granted);
+        let first = tracks.get(index);
+        let moves = first.is_some_and(|track| track.playable && track.provider_id().is_some());
+        let Some(login) = login.filter(|_| moves) else {
+            if first.is_some_and(|track| track.playable) {
+                self.expect(state);
+            }
+            return false;
+        };
+        let now = &away.there.state;
+        let shuffle = match shuffled {
+            Some(on) if on != now.shuffle.is_some_and(Shuffle::shuffles) => on.into(),
+            _ => now.shuffle.unwrap_or_default(),
+        };
+        let name = origin.as_ref().map(|origin| origin.name.clone());
+        let Some(rows) = laid_out(shuffle, tracks, index, origin, station) else {
+            return false;
+        };
+        if let (Some(Collection::Playlist(id)), Some(name)) = (&rows.context, name) {
+            state.names.insert((slug.to_owned(), id.clone()), name);
+        }
+        let asked = Snapshot {
+            playing: true,
+            repeat: now.repeat,
+            volume: 1.,
+            stamp: Some(SystemTime::now()),
+            ..rows
+        };
+        state.completes = asked.context.is_some() && away.companion.about.is_some();
+        let known: HashMap<&str, &music::Track> = tracks
+            .iter()
+            .filter_map(|track| Some((track.provider_id()?, track)))
+            .collect();
+        self.accounts.remember(
+            slug,
+            asked
+                .tracks()
+                .filter_map(|row| known.get(row.id.as_str()).map(|track| (*track).clone()))
+                .collect(),
+        );
+        let start = Start {
+            state: Arc::new(asked.handed_over()),
+            preserve_queue: true,
+            restart: true,
+        };
+        let song = |id: &str| Some(account::song(slug, known.get(id)?));
+        let order = sonora::hand_over(&start, Some(login.clone()), None, song);
+        self.outbox.send(Errand::Order(away.there.id, order));
+        state.foresee(Shifting::Play, started(now, &asked));
+        if let Some(foreseen) = &mut state.foreseen {
+            foreseen.from = Some((login, slug.to_owned()));
+        }
+        true
+    }
+
+    /// Queues `tracks` on the device in `away`, whose queue only takes songs of the account it plays from.
+    fn queue_there(
+        &self,
+        state: &mut State,
+        away: &Away,
+        slug: &str,
+        tracks: &[music::Track],
+        placement: QueuePlacement,
+    ) {
+        let songs = tracks
+            .iter()
+            .filter(|track| track.playable && track.provider_id().is_some());
+        let tracks: Vec<_> = songs.take(MOST_SONGS).cloned().collect();
+        if slug != away.slug || tracks.is_empty() {
+            return self.listener.problem(Problem::Unavailable);
+        }
+        let songs = tracks
             .iter()
             .map(|track| account::song(slug, track))
-            .collect()
-    };
-    Some(match command {
-        Command::Pause => Order::Pause,
-        Command::Resume => Order::Resume,
-        Command::Next => Order::Next,
-        Command::Previous | Command::StepBack => Order::Previous,
-        Command::Seek(to) => Order::Seek {
-            position_ms: millis(*to),
-        },
-        Command::Shuffle(on) => Order::Shuffle { on: *on },
-        Command::Repeat(repeat) => Order::Repeat {
-            repeat: repeat_there(*repeat),
-        },
-        Command::Jump(uid) => {
-            let (place, track) = placed(uid)?;
-            Order::Jump {
-                place,
-                track,
-                uid: None,
-            }
-        }
-        Command::Remove(uid) => {
-            let (place, track) = placed(uid)?;
-            Order::Remove {
-                place,
-                track,
-                uid: None,
-            }
-        }
-        Command::Move(from, gap) => Order::Move {
-            from: *from,
-            gap: *gap,
-            track: next?.get(*from)?.track.clone(),
-            uid: None,
-        },
-        Command::ClearUpcoming => Order::Clear,
-        Command::Play {
-            slug,
-            tracks,
-            index,
-            ..
-        } => {
-            let first = index.saturating_sub(BEHIND);
-            let last = (index + AHEAD).min(tracks.len());
-            Order::Start {
-                songs: songs(slug, tracks.get(first..last)?),
-                index: index - first,
-                position_ms: 0,
-                shuffled: false,
-                began: None,
-                state: None,
-            }
-        }
-        Command::PlayAny {
-            slug,
-            tracks,
-            shuffled,
-            opener,
-            ..
-        } => Order::Start {
-            songs: songs(slug, &tracks[..tracks.len().min(AHEAD)]),
-            index: opener.unwrap_or_default().min(AHEAD - 1),
-            position_ms: 0,
-            shuffled: *shuffled,
-            began: None,
-            state: None,
-        },
-        Command::Radio(tuned) => Order::Start {
-            songs: songs(&tuned.slug, &tuned.opener),
-            index: 0,
-            position_ms: 0,
-            shuffled: false,
-            began: None,
-            state: None,
-        },
-        Command::Complete { slug, rest, .. } => Order::Queue {
-            songs: songs(slug, &rest[..rest.len().min(AHEAD)]),
-            spot: Spot::Last,
-            gap: None,
-        },
-        Command::Place {
-            slug,
-            tracks,
-            placement,
-            ..
-        } => Order::Queue {
-            songs: songs(slug, &tracks[..tracks.len().min(AHEAD)]),
-            spot: match placement {
-                QueuePlacement::Next | QueuePlacement::Gap(0) => Spot::Next,
-                QueuePlacement::End => Spot::End,
-                QueuePlacement::Last | QueuePlacement::Gap(_) => Spot::Last,
-            },
-            gap: match placement {
-                QueuePlacement::Gap(gap) => Some(*gap),
-                _ => None,
-            },
-        },
-        _ => return None,
-    })
+            .collect();
+        let mut upcoming = away.there.state.upcoming.clone();
+        let by_hand = upcoming.iter().take_while(|row| row.queued).count();
+        let similar = upcoming.iter().rev().take_while(|row| row.suggested);
+        let whole = upcoming.len() - similar.count();
+        let (spot, gap, place) = match placement {
+            QueuePlacement::Next => (Spot::Next, None, 0),
+            QueuePlacement::End => (Spot::End, None, by_hand),
+            QueuePlacement::Last => (Spot::Last, None, whole),
+            QueuePlacement::Gap(gap) => (Spot::End, Some(gap), gap.min(upcoming.len())),
+        };
+        self.outbox.send(Errand::Order(
+            away.there.id,
+            Order::Queue { songs, spot, gap },
+        ));
+        let rows = tracks.iter().filter_map(music::Track::provider_id);
+        let rows = rows.map(|id| QueuedTrack::new(id.to_owned(), spot != Spot::Last));
+        upcoming.splice(place..place, rows);
+        self.accounts.remember(slug, tracks);
+        state.edit(&away.there.state, upcoming);
+    }
+
+    /// Goes on as if so much time had passed since something was asked of another device.
+    #[cfg(test)]
+    pub fn wait(&self, time: Duration) {
+        let mut state = self.state();
+        let back = |at: &mut Instant| *at = at.checked_sub(time).unwrap_or(*at);
+        state
+            .foreseen
+            .iter_mut()
+            .for_each(|asked| back(&mut asked.at));
+        (state.moving.iter_mut()).for_each(|moving| back(&mut moving.until));
+        state.starting.iter_mut().for_each(back);
+        state.took.iter_mut().for_each(back);
+        state
+            .playing
+            .iter_mut()
+            .for_each(|held| back(&mut held.asked));
+        drop(state);
+        self.tick();
+    }
 }
 
-/// Changes the view the way `order` will.
-fn foresee(state: &mut State, id: i64, order: &Order, at: u64) {
-    let now = Instant::now();
-    if let Order::Start {
-        songs,
-        index,
-        position_ms,
-        ..
-    } = order
-    {
-        let Some(song) = songs.get(*index) else {
+impl State {
+    /// Shows `asked` in place of what the device on the stage tells, until it tells of that. An edit leaves a
+    /// song that was asked for before it on its way.
+    fn foresee(&mut self, kind: Shifting, asked: Option<Snapshot>) {
+        let (Some((told, _)), Some(state)) = (&self.told, asked) else {
             return;
         };
-        let before = state.view.take().map(|view| view.state);
-        state.view = Some(View {
-            state: Elsewhere {
-                id,
-                song: song.clone(),
-                position_ms: *position_ms,
-                playing: true,
-                next: songs[index + 1..]
-                    .iter()
-                    .take(account::MOST_NEXT)
-                    .cloned()
-                    .collect(),
-                began: None,
-                ..before.unwrap_or_default()
+        let reported = told.state.clone();
+        let before = self.foreseen.take().filter(Foreseen::holds);
+        let pending = before.as_ref().filter(|asked| asked.shift.new_track);
+        let kind = match (kind, pending) {
+            (Shifting::Edit, Some(asked)) => asked.shift.kind,
+            _ => kind,
+        };
+        match (kind, &mut self.playing) {
+            (Shifting::Play, held) => *held = None,
+            (Shifting::Seek | Shifting::Skip, Some(held)) => held.value.1 = state.position,
+            _ => {}
+        }
+        self.foreseen = Some(Foreseen {
+            shift: Shift {
+                new_track: current_id(&state) != current_id(&reported),
+                state: Arc::new(state),
+                reported,
+                kind,
+                asked: SystemTime::now(),
             },
-            since: now,
-            ours: false,
-            due: Some(now + PATIENCE),
+            at: Instant::now(),
+            from: before.and_then(|asked| asked.from),
         });
-        return;
     }
-    let Some(view) = &mut state.view else { return };
-    let there = &mut view.state;
-    let mut turn = |there: &mut Elsewhere, place: usize| {
-        if place < there.next.len() {
-            there.song = there.next.drain(..=place).next_back().unwrap_or_default();
-            view.due = Some(now + PATIENCE);
-        }
-        there.position_ms = 0;
-        there.playing = true;
-        there.began = None;
-        view.since = now;
-    };
-    match order {
-        Order::Resume => {
-            there.playing = true;
-            view.since = now;
-        }
-        Order::Pause => {
-            (there.position_ms, there.playing) = (at, false);
-            view.since = now;
-        }
-        Order::Next => turn(there, 0),
-        Order::Jump { place, .. } => turn(there, *place),
-        Order::Previous => {
-            there.position_ms = 0;
-            view.since = now;
-        }
-        Order::Seek { position_ms } => {
-            there.position_ms = *position_ms;
-            view.since = now;
-        }
-        Order::Shuffle { on } => there.shuffle = *on,
-        Order::Repeat { repeat } => there.repeat = *repeat,
-        Order::Volume { percent } => there.volume = Some(*percent),
-        Order::Remove { place, .. } if *place < there.next.len() => {
-            there.next.remove(*place);
-        }
-        Order::Move { from, gap, .. } if *from < there.next.len() => {
-            let song = there.next.remove(*from);
-            let gap = if gap > from { gap - 1 } else { *gap };
-            there.next.insert(gap.min(there.next.len()), song);
-        }
-        Order::Clear => there.next.clear(),
-        Order::Queue { songs, spot, .. } => {
-            let place = match spot {
-                Spot::Next | Spot::End => 0,
-                Spot::Last => there.next.len(),
-            };
-            there.next.splice(place..place, songs.iter().cloned());
-            there.next.truncate(account::MOST_NEXT);
-        }
-        _ => {}
+
+    fn edit(&mut self, now: &Snapshot, upcoming: Vec<QueuedTrack>) {
+        self.foresee(
+            Shifting::Edit,
+            Some(Snapshot {
+                upcoming,
+                ..now.clone()
+            }),
+        );
     }
 }
 
-fn kind(device: &Device) -> PlaybackDeviceKind {
-    match device.kind.as_str() {
-        "computer" => PlaybackDeviceKind::Computer,
-        "phone" => PlaybackDeviceKind::Phone,
-        "tablet" => PlaybackDeviceKind::Tablet,
-        _ => PlaybackDeviceKind::Other,
+/// Music to start: its songs, the one to open with, where they are from and what follows them.
+type Plan<'a> = (
+    &'a [music::Track],
+    usize,
+    Option<Origin>,
+    Option<Station<Origin>>,
+);
+
+/// The player of a device that starts `tracks` at `index`, in the order they play in from then on.
+fn laid_out(
+    shuffle: Shuffle,
+    tracks: &[music::Track],
+    index: usize,
+    origin: Option<Origin>,
+    station: Option<Station<Origin>>,
+) -> Option<Snapshot> {
+    let mut order = logic::queue::Order::new(shuffle);
+    order.start(tracks.to_vec(), index, origin);
+    if let Some(station) = station {
+        order.follow(station);
+    }
+    handed::rows(&order, |_| true)
+}
+
+/// What the app calls the `row` at `place` of a list. An older app gives its songs no uid.
+fn occurrence(place: usize, row: &QueuedTrack) -> String {
+    match row.uid.is_empty() {
+        true => format!("{place} {}", row.id),
+        false => row.uid.clone(),
     }
 }
 
-/// What the account is told of a song on show. A cover from the listener's own server does not go.
-fn song_of(track: &models::Track) -> Song {
-    Song {
-        provider: track.provider.clone(),
-        track: track.id.clone(),
-        name: track.name.clone(),
-        artists: track
-            .artist_refs
-            .iter()
-            .map(|artist| account::Artist {
-                name: artist.name.clone(),
-                id: artist.id.clone(),
-                ..Default::default()
-            })
-            .collect(),
-        album: track.album.clone(),
-        album_id: track.album_id.clone(),
-        cover: track
-            .cover
-            .as_deref()
-            .filter(|cover| is_public(cover))
-            .map(str::to_owned),
-        duration_ms: track.duration_ms,
-        explicit: track.explicit,
-        ..Song::default()
-    }
-}
-
-pub(super) fn repeat_there(repeat: Repeat) -> account::Repeat {
-    match repeat {
-        Repeat::Off => account::Repeat::Off,
-        Repeat::All => account::Repeat::All,
-        Repeat::One => account::Repeat::One,
-    }
-}
-
-fn repeat_here(repeat: account::Repeat) -> Repeat {
-    match repeat {
-        account::Repeat::Off => Repeat::Off,
-        account::Repeat::All => Repeat::All,
-        account::Repeat::One => Repeat::One,
-    }
-}
-
-/// What the phone's own player says reaches the app while it is on the stage. Once it sets out to play
-/// it takes the stage back.
+/// What the phone's own player says reaches the app while no other device is on the stage. Once it sets out to
+/// play it has playback.
 impl Listener for Stage {
-    fn playback(&self, playback: Playback) {
-        let away = self.state().chosen.is_some();
-        match (away, playback.wants_play()) {
-            (false, _) => self.listener.playback(playback),
-            (true, true) => self.come_back(),
-            (true, false) => {}
+    fn playback(&self, mut playback: Playback) {
+        let _telling = self.telling();
+        let mut state = self.state();
+        let plays = playback.wants_play();
+        state.leaving &= plays;
+        if playback.track.is_some() {
+            state.starting = None;
         }
+        let claims = plays && !state.held && !state.leaving;
+        let over = playback.track.is_none() && playback.status == Status::Idle;
+        let over = over && state.held && state.starting.is_none();
+        if claims {
+            self.claim(&mut state);
+            self.pass_on(&state);
+        } else if over {
+            // with nothing left to play here the app shows what was paused before it
+            self.release(&mut state);
+        }
+        if over || state.shows_away || self.away(&state).is_some() {
+            return self.present(state);
+        }
+        self.list(&state);
+        playback.tap = playback.tap.max(state.tap);
+        drop(state);
+        self.listener.playback(playback);
     }
 
     fn progress(&self, position_ms: u64, duration_ms: u64) {
-        if self.state().chosen.is_none() {
+        if !self.is_away() {
             self.listener.progress(position_ms, duration_ms);
         }
     }
 
     fn queue(&self, queue: Queue) {
-        if self.state().chosen.is_none() {
+        if !self.is_away() {
             self.listener.queue(queue);
         }
     }
@@ -872,6 +1596,19 @@ impl Handle {
         &self.stage
     }
 
+    /// Moves playback to the device `id`, or here without one. Answers what the player shows now.
+    pub fn choose(&self, id: Option<i64>) -> Playback {
+        match id {
+            Some(id) => self.stage.send_to(id),
+            None => {
+                if let Some(handed) = self.stage.bring_here() {
+                    return self.tap(Command::Receive(Box::new(handed)));
+                }
+            }
+        }
+        self.playback()
+    }
+
     /// Takes in how loud the phone plays, in percent, for the other devices to show.
     pub fn sounds_at(&self, percent: u8) {
         let before = self.shown().volume.replace(percent);
@@ -883,84 +1620,105 @@ impl Handle {
 
     /// Does what another device of the listener asks of the phone's own player.
     pub fn obey(&self, order: Order) {
-        let place = |place: usize, track: &str| {
-            let shown = self.shown();
-            let upcoming = &shown.queue.upcoming;
-            let there = upcoming.get(place).filter(|song| song.track.id == track);
-            let song = there.or_else(|| upcoming.iter().find(|song| song.track.id == track))?;
-            Some(song.uid.clone())
-        };
-        let tracks = |songs: &[Song]| -> Option<(String, Vec<music::Track>)> {
-            let slug = self.accounts.slug_like(&songs.first()?.provider)?;
-            Some((slug, songs.iter().map(account::track).collect()))
-        };
         let command = match order {
-            Order::Resume => Some(Command::Resume),
-            Order::Pause => Some(Command::Pause),
-            Order::Next => Some(Command::Next),
-            Order::Previous => Some(Command::Previous),
-            Order::Seek { position_ms } => Some(Command::Seek(Duration::from_millis(position_ms))),
-            Order::Shuffle { on } => Some(Command::Shuffle(on)),
-            Order::Repeat { repeat } => Some(Command::Repeat(repeat_here(repeat))),
-            Order::Jump {
-                place: at, track, ..
-            } => place(at, &track).map(Command::Jump),
-            Order::Remove {
-                place: at, track, ..
-            } => place(at, &track).map(Command::Remove),
-            Order::Move { from, gap, .. } => Some(Command::Move(from, gap)),
-            Order::Clear => Some(Command::ClearUpcoming),
             Order::Start {
                 songs,
                 index,
                 position_ms,
                 shuffled,
                 began,
-                ..
-            } => tracks(&songs).and_then(|(slug, mut tracks)| {
-                if index >= tracks.len() {
-                    return None;
-                }
-                Some(match (shuffled, position_ms) {
-                    (true, _) => Command::PlayAny {
-                        slug,
-                        tracks,
-                        origin: None,
-                        shuffled,
-                        opener: None,
-                    },
-                    (false, 0) => Command::Play {
-                        slug,
-                        tracks,
-                        index,
-                        origin: None,
-                    },
-                    (false, at) => Command::Continue {
-                        slug,
-                        tracks: tracks.split_off(index),
-                        at: Duration::from_millis(at),
-                        began,
-                    },
-                })
-            }),
-            Order::Queue { songs, spot, gap } => {
-                tracks(&songs).map(|(slug, tracks)| Command::Place {
-                    slug,
-                    tracks,
-                    origin: None,
-                    placement: match (gap, spot) {
-                        (Some(gap), _) => QueuePlacement::Gap(gap),
-                        (None, Spot::Next) => QueuePlacement::Next,
-                        (None, Spot::End) => QueuePlacement::End,
-                        (None, Spot::Last) => QueuePlacement::Last,
-                    },
-                })
+                state,
+            } => {
+                let at = Duration::from_millis(position_ms);
+                let handed = state.and_then(|state| Handover::read(&state, at));
+                let command = match handed {
+                    Some(handed) => self.handed_over(handed, &songs, began),
+                    None => self.songs_sent(&songs, (index, at), shuffled, began),
+                };
+                let Some(command) = command else {
+                    return log::warn!("connect: no account here plays what another device sent");
+                };
+                self.stage.expect(&mut self.stage.state());
+                command
             }
             // the app sets the volume of the phone
-            Order::Volume { .. } | Order::Unknown => None,
+            Order::Volume { .. } => return,
+            Order::Unknown => {
+                return log::warn!("connect: a newer app asked for something unknown");
+            }
+            order => Command::Asked(order),
         };
-        if let Some(command) = command {
-            self.send_own(command);
+        self.send_own(command);
+    }
+
+    /// The whole player another device handed over, for the account here that plays it.
+    fn handed_over(
+        &self,
+        Handover { login, start }: Handover,
+        songs: &[Song],
+        began: Option<i64>,
+    ) -> Option<Command> {
+        let provider = songs.first().map_or("", |song| song.provider.as_str());
+        let slug = self.accounts.slot_for(login.as_ref(), provider)?;
+        let songs = handed::playable(&self.accounts, &slug, songs).into_iter();
+        Some(Command::Receive(Box::new(Handed {
+            songs: songs
+                .filter_map(|track| Some((track.provider_id()?.to_owned(), track)))
+                .collect(),
+            state: start.state,
+            began,
+            takes: true,
+            slug,
+        })))
+    }
+
+    /// The songs an app sent that tells of nothing else.
+    fn songs_sent(
+        &self,
+        songs: &[Song],
+        (index, at): (usize, Duration),
+        shuffled: bool,
+        began: Option<i64>,
+    ) -> Option<Command> {
+        let chosen = songs.get(index)?;
+        let slug = self.accounts.slot_for(None, &chosen.provider)?;
+        if shuffled {
+            return Some(Command::PlayAny {
+                tracks: handed::playable(&self.accounts, &slug, songs),
+                slug,
+                origin: None,
+                shuffled,
+                opener: None,
+            });
         }
+        let rows = |songs: &[Song]| -> Vec<(QueuedTrack, music::Track)> {
+            let tracks = handed::playable(&self.accounts, &slug, songs).into_iter();
+            let row = |id: &str| QueuedTrack::new(id.to_owned(), false);
+            tracks
+                .filter_map(|track| Some((row(track.provider_id()?), track)))
+                .collect()
+        };
+        let parts = [&songs[..index], &songs[index..=index], &songs[index + 1..]].map(rows);
+        let known = parts.iter().flatten();
+        let known = known.map(|(row, track)| (row.id.clone(), track.clone()));
+        let known: HashMap<_, _> = known.collect();
+        let [previous, track, upcoming] =
+            parts.map(|part| part.into_iter().map(|(row, _)| row).collect::<Vec<_>>());
+        Some(Command::Receive(Box::new(Handed {
+            state: Arc::new(Snapshot {
+                track: Some(track.into_iter().next()?),
+                previous,
+                upcoming,
+                playing: true,
+                position: at,
+                duration: Duration::from_millis(chosen.duration_ms),
+                stamp: Some(SystemTime::now()),
+                ..Snapshot::default()
+            }),
+            songs: known,
+            began,
+            takes: true,
+            slug,
+        })))
     }
 }

@@ -1902,8 +1902,12 @@ impl Sonora {
     /// holds downloads back and decides which of a service's two choices the next song streams at.
     pub fn set_network(&self, reachable: bool, metered: bool) {
         log::info!("network: reachable {reachable}, metered {metered}");
-        if self.network.tell(Link { reachable, metered }) {
+        let link = Link { reachable, metered };
+        let before = self.network.link();
+        if self.network.tell(link) {
             self.accounts.check();
+        }
+        if reachable && link != before {
             self.following.reconnected();
         }
         self.meter(metered);

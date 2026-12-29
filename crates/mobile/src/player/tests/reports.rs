@@ -1,8 +1,10 @@
 //! What the provider and the scrobbling services hear while songs play.
 
+use music::connect::{QueuedTrack, Shuffle, Snapshot};
 use scrobble::{Account, KeyRefused, Link, Play, Rejected, Secret, Service, Threshold};
 
 use super::*;
+use crate::player::handed::Handed;
 use crate::reports::{Scrobblers, Target};
 
 /// A service that writes down what it is told. Its answers fail while `down` is set, and it rejects
@@ -283,45 +285,155 @@ async fn the_history_learns_how_long_each_play_was_heard() {
     assert_eq!(plays, [("a", Some(150), true), ("b", Some(5), false)]);
 }
 
-#[tokio::test]
-async fn the_music_of_another_device_goes_on_where_it_is_with_the_songs_after_it() {
-    let mut rig = Rig::new();
-    let at = Duration::from_secs(60);
-    let told = Arc::new(Mutex::new(Vec::new()));
-    let teller = told.clone();
-    rig.deck.reports.tell_with(Arc::new(move |now| {
-        teller.lock().unwrap().push(now);
-    }));
-    rig.send(Command::Continue {
+/// The song `ids` begins with comes back from another device with the songs after it, where its play `began`.
+fn comes_back(ids: &[&str], began: i64) -> Command {
+    paused_or_not(ids, began, true)
+}
+
+fn paused_or_not(ids: &[&str], began: i64, playing: bool) -> Command {
+    let row = |id: &&str| QueuedTrack::new((*id).to_owned(), false);
+    let known = ids.iter().map(|id| ((*id).to_owned(), song(id)));
+    Command::Receive(Box::new(Handed {
         slug: "one".into(),
-        tracks: songs(&["a", "b", "c"]),
-        at,
-        began: Some(7_000),
-    });
-    assert_eq!(rig.deck.position, at);
-    let id = rig.deck.current_id();
-    rig.event(PlaybackEvent::Playing { id, at });
-    let told = told.lock().unwrap();
-    let Some(account::Now::Playing(playing)) = told.last() else {
-        panic!("{told:?}");
-    };
-    let next: Vec<_> = playing.next.iter().map(|song| song.name.as_str()).collect();
-    assert_eq!((playing.position_ms, next), (60_000, vec!["b", "c"]));
-    assert_eq!(playing.began, Some(7_000));
+        state: Arc::new(Snapshot {
+            track: ids.first().map(row),
+            upcoming: ids[1..].iter().map(row).collect(),
+            playing,
+            position: Duration::from_secs(90),
+            duration: Duration::from_secs(180),
+            ..Snapshot::default()
+        }),
+        songs: known.collect(),
+        began: Some(began),
+        takes: true,
+    }))
 }
 
 #[tokio::test]
-async fn the_song_that_comes_back_goes_on_in_its_own_queue() {
+async fn a_song_that_loaded_again_is_told_where_it_is() {
     let mut rig = Rig::new();
-    rig.album(&["a", "b"], 0).reaches(5).send(Command::Pause);
+    rig.album(&["a", "b"], 0).reaches(30);
+    assert_eq!(rig.states().await, "Playing a 0");
+    let id = rig.deck.current_id();
+    let at = Duration::from_secs(30);
+    rig.event(PlaybackEvent::Loading { id: id.clone(), at });
+    rig.event(PlaybackEvent::Playing { id, at });
+    assert_eq!(rig.states().await, "Playing a 30");
+}
+
+#[tokio::test]
+async fn the_music_of_another_device_goes_on_as_the_play_it_was() {
+    let mut rig = Rig::new();
     let at = Duration::from_secs(90);
-    rig.send(Command::Continue {
-        slug: "one".into(),
-        tracks: songs(&["a", "z"]),
-        at,
-        began: Some(7_000),
-    });
-    assert_eq!((rig.deck.position, rig.deck.wants_play), (at, true));
-    let next = rig.deck.order.upcoming().next().unwrap();
-    assert_eq!(next.name, "b");
+    rig.send(comes_back(&["a", "b", "c"], 7_000));
+    let id = rig.deck.current_id();
+    rig.event(PlaybackEvent::Playing { id, at });
+    assert_eq!((rig.deck.position, rig.upcoming()), (at, "b c".into()));
+    assert_eq!(rig.deck.made.as_ref().unwrap().at, 7_000);
+}
+
+#[tokio::test]
+async fn the_song_that_comes_back_goes_on_with_the_queue_it_has_by_now() {
+    let mut rig = Rig::new();
+    let own: Vec<String> = (0..60).map(|id| id.to_string()).collect();
+    let own: Vec<&str> = own.iter().map(String::as_str).collect();
+    rig.album(&own, 0).reaches(5).send(Command::Pause);
+    let whole = rig.upcoming();
+    let began = rig.deck.made.as_ref().unwrap().at;
+    rig.calls();
+    // only the next songs are told, so the queue here knows more
+    let Command::Receive(mut handed) = comes_back(&own[..51], began) else {
+        unreachable!()
+    };
+    Arc::make_mut(&mut handed.state).shuffle = Some(Shuffle::Off);
+    rig.send(Command::Receive(handed));
+    assert_eq!(rig.deck.position, Duration::from_secs(90));
+    assert!(rig.deck.wants_play);
+    assert_eq!(rig.upcoming(), whole);
+    // a queue that was told whole and changed there is the one that counts
+    rig.send(Command::Pause)
+        .send(comes_back(&["0", "z", "1"], began));
+    assert_eq!((rig.current(), rig.upcoming()), ("0".into(), "z 1".into()));
+    assert!(rig.deck.wants_play);
+    assert!(!rig.calls().contains("load"), "it was loaded already");
+}
+
+#[tokio::test]
+async fn what_the_other_device_paused_waits_here_where_it_was() {
+    let at = Duration::from_secs(90);
+    let mut rig = Rig::new();
+    rig.album(&["a", "b"], 0).send(Command::Pause);
+    let handle = rig.handle();
+    rig.calls();
+    let shown = handle.tap(paused_or_not(&["c", "d"], 7_000, false));
+    assert_eq!((shown.status, shown.position_ms), (Status::Paused, 90_000));
+    rig.send(paused_or_not(&["c", "d"], 7_000, false));
+    let stands = |rig: &Rig| (rig.current(), rig.upcoming(), rig.deck.status);
+    assert_eq!(stands(&rig), ("c".into(), "d".into(), Status::Paused));
+    assert_eq!((rig.deck.position, rig.deck.wants_play), (at, false));
+    assert!(!rig.calls().contains("load"));
+    // play goes on from there, as the play it was
+    rig.send(Command::Resume);
+    let id = rig.deck.current_id();
+    rig.event(PlaybackEvent::Playing { id, at });
+    assert_eq!((rig.deck.position, rig.deck.status), (at, Status::Playing));
+    assert_eq!(rig.deck.made.as_ref().unwrap().at, 7_000);
+
+    rig.reaches(100).send(Command::Pause);
+    rig.send(paused_or_not(&["c", "e"], 7_000, false));
+    assert_eq!(stands(&rig), ("c".into(), "e".into(), Status::Paused));
+    assert_eq!((rig.deck.position, rig.deck.wants_play), (at, false));
+}
+
+#[tokio::test]
+async fn a_song_played_anew_on_the_other_device_comes_back_as_that_play() {
+    let mut rig = Rig::new();
+    rig.plays_known(&["a"], None).heard_for(91);
+    let first = rig.deck.made.as_ref().unwrap().at;
+    assert!(rig.deck.made.as_ref().unwrap().counted);
+    let made = |rig: &Rig| {
+        let made = rig.deck.made.as_ref().unwrap();
+        (made.at, made.counted)
+    };
+    // the play that was here before goes on
+    rig.send(Command::Pause).send(comes_back(&["a"], first));
+    rig.sounds();
+    assert_eq!(made(&rig), (first, true));
+    rig.send(Command::Pause).send(comes_back(&["a"], 7_000));
+    rig.sounds();
+    assert_eq!(made(&rig), (7_000, false));
+}
+
+#[tokio::test]
+async fn a_shuffled_queue_comes_back_in_the_order_it_was_told_in() {
+    let own: Vec<String> = (0..30).map(|id| id.to_string()).collect();
+    let own: Vec<&str> = own.iter().map(String::as_str).collect();
+    let mut rig = Rig::new();
+    rig.send(Command::Shuffle(true)).album(&own, 0);
+    rig.send(Command::Pause);
+    let before = rig.upcoming();
+    // the listener added a song on the other device, to play next
+    let next: Vec<&str> = std::iter::once("q").chain(before.split(' ')).collect();
+    let told: Vec<&str> = std::iter::once("0").chain(next.iter().copied()).collect();
+    rig.send(comes_back(&told, 7_000));
+    assert_eq!(
+        (rig.current(), rig.upcoming()),
+        ("0".into(), next.join(" "))
+    );
+    assert!(rig.deck.order.shuffle());
+    // songs that are not in the queue any more do not come back with its own order
+    rig.send(comes_back(&["0", "r", "q"], 7_000));
+    rig.send(Command::Shuffle(false));
+    assert_eq!(rig.upcoming(), "r q");
+}
+
+#[tokio::test]
+async fn a_song_that_was_the_last_one_here_goes_on_as_the_play_of_the_other_device() {
+    let mut rig = Rig::new();
+    rig.album(&["a"], 0).ends();
+    assert!(rig.deck.made.is_none());
+    rig.send(comes_back(&["a"], 7_000));
+    let (id, at) = (rig.deck.current_id(), Duration::from_secs(90));
+    rig.event(PlaybackEvent::Playing { id, at });
+    assert_eq!(rig.deck.made.as_ref().unwrap().at, 7_000);
 }

@@ -29,6 +29,7 @@ mod denied;
 mod devices;
 mod far;
 mod foresight;
+mod handed;
 mod listening;
 mod passing;
 mod reports;
@@ -194,8 +195,8 @@ impl MusicApi for NoCatalogue {
     async fn set_track_saved(&self, _: &str, _: bool) -> Result<()> {
         unreachable!()
     }
-    async fn track(&self, _: &str) -> Result<music::Track> {
-        unreachable!()
+    async fn track(&self, id: &str) -> Result<music::Track> {
+        Ok(song(id))
     }
     async fn credits(&self, _: &str) -> Result<Vec<music::Credit>> {
         unreachable!()
@@ -240,7 +241,7 @@ impl MusicApi for NoCatalogue {
         unreachable!()
     }
     async fn album_tracks(&self, _: &str) -> Result<Vec<music::Track>> {
-        unreachable!()
+        Ok(songs(&["a", "b", "c", "d", "e"]))
     }
     async fn playlist(&self, _: &str) -> Result<music::PlaylistDetail> {
         let answer = self
@@ -266,6 +267,7 @@ impl MusicApi for NoCatalogue {
 #[derive(Default)]
 struct Told {
     playbacks: Mutex<Vec<Playback>>,
+    queues: Mutex<Vec<Queue>>,
     progress: Mutex<Vec<u64>>,
     problems: Mutex<Vec<Problem>>,
     notices: Mutex<Vec<PlayerNotice>>,
@@ -280,7 +282,9 @@ impl Listener for Told {
     fn progress(&self, position_ms: u64, _duration_ms: u64) {
         self.progress.lock().unwrap().push(position_ms);
     }
-    fn queue(&self, _queue: Queue) {}
+    fn queue(&self, queue: Queue) {
+        self.queues.lock().unwrap().push(queue);
+    }
     fn problem(&self, problem: Problem) {
         self.problems.lock().unwrap().push(problem);
     }
@@ -477,10 +481,10 @@ impl Rig {
                 scrobblers.clone(),
                 Backlog::open(folder.0.join("scrobbles.json")),
                 told.clone(),
-                Arc::new(|_| {}),
             ),
             Outward {
                 listener: told.clone(),
+                teller: Arc::new(|_| {}),
                 shown: Arc::default(),
                 commands,
             },
@@ -546,18 +550,16 @@ impl Rig {
         );
     }
 
-    /// What stands between this deck and the app, with `orders` for other devices.
-    fn stage(
-        &self,
-        orders: UnboundedSender<(i64, account::Order)>,
-    ) -> Arc<crate::player::far::Stage> {
-        Arc::new(crate::player::far::Stage::new(
-            self.told.clone(),
+    /// What stands between this deck and the app, with what it has to say to other devices.
+    fn stage(&self, outbox: Arc<super::far::Outbox>) -> Arc<super::far::Stage> {
+        super::far::Stage::new(
+            tokio::runtime::Handle::current(),
+            (self.told.clone(), outbox),
             self.deck.shown.clone(),
+            self.deck.commands.clone(),
             Arc::default(),
             self.deck.accounts.clone(),
-            orders,
-        ))
+        )
     }
 
     /// The way in to this deck, whose commands wait until the test carries them out.
@@ -569,7 +571,7 @@ impl Rig {
             taps: Arc::default(),
             accounts: self.deck.accounts.clone(),
             stock: self.stock.clone(),
-            stage: self.stage(tokio::sync::mpsc::unbounded_channel().0),
+            stage: self.stage(super::far::Outbox::new().0),
         }
     }
 
@@ -1637,7 +1639,10 @@ async fn a_lost_network_holds_the_song_until_it_is_back() {
     assert_eq!(*rig.told.problems.lock().unwrap(), [Problem::Offline]);
     rig.offline.store(false, Ordering::Relaxed);
     rig.probed().await;
-    assert_eq!((rig.current(), rig.calls()), ("a".into(), "load a".into()));
+    // the song may have played for a few milliseconds before the network went
+    let calls = rig.calls();
+    assert_eq!(rig.current(), "a");
+    assert_eq!(calls.split(" @").next(), Some("load a"));
 }
 
 #[tokio::test]

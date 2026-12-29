@@ -298,6 +298,11 @@ impl Listening {
         self.aside = self.room.is_some();
     }
 
+    /// Whether the listener is in a session.
+    pub(super) fn is_in(&self) -> bool {
+        self.room.is_some()
+    }
+
     pub(super) fn is_aside(&self) -> bool {
         self.aside
     }

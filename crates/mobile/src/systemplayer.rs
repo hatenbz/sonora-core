@@ -1042,9 +1042,7 @@ impl Sonora {
     /// Takes in what the system's player does. The app calls it on every change and twice a second
     /// while something sounds.
     pub fn system_player_said(&self, report: SystemPlayerReport) {
-        if let Some(command) = BRIDGE.said(report) {
-            self.player.send(command);
-        }
+        self.player.said(BRIDGE.said(report));
     }
 
     /// Records that the start of the song `serial` names failed.

@@ -1,18 +1,18 @@
 //! The open connection to the account, over which it tells at once what other devices do.
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{Instant, sleep, timeout};
 use wire::{Device, Elsewhere, Order, Ordered};
 
 use crate::connect::About;
-use crate::{Member, PATIENCE, Refusal, signed};
+use crate::{Member, PATIENCE, Refusal, http, send, signed};
 
 /// How long the server may stay silent before the connection counts as broken. It sends something
 /// every twenty seconds.
@@ -24,6 +24,9 @@ const EVERY: Duration = Duration::from_secs(60);
 /// How long a connection has to last before the next one is opened soon again. One that ends at once
 /// would otherwise be opened every second, with a sync each time.
 const LASTING: Duration = Duration::from_secs(10);
+/// How long the connection may be gone before the other devices count as gone too. The server takes about
+/// as long to give up a device that went silent.
+const GONE: Duration = Duration::from_secs(10);
 /// A connection may stay open for as long as it likes.
 const FOREVER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// The longest event that is read, in bytes.
@@ -48,35 +51,61 @@ pub enum News {
 }
 
 /// Tells the news of the account for as long as `member` is signed in on this `kind` of device, and comes back once the device
-/// was signed out from elsewhere. A connection that breaks is opened anew, at once when `hurry` is
-/// notified. Without one the history is synced every minute.
+/// was signed out from elsewhere. A connection that breaks is opened anew. So is one that stands, or a
+/// try to open one, at once when `hurry` is notified, since it may lead through a network that is gone.
+/// [`reconnect`](crate::reconnect) goes first then. Without a connection the history is synced every
+/// minute.
 pub async fn follow(member: &Member, kind: &str, hurry: &Notify, mut tell: impl FnMut(News)) {
     let mut wait = SOON;
+    let mut there = Instant::now();
     loop {
+        // a call from before this connection is not about it
+        tokio::select! {
+            biased;
+            () = hurry.notified() => {}
+            () = std::future::ready(()) => {}
+        }
         let mut opened = None;
-        let ended = listen(member, kind, |news| {
+        let connection = listen(member, kind, |news| {
             opened.get_or_insert_with(Instant::now);
             tell(news);
-        })
-        .await;
-        match ended {
-            Err(error) if Refusal::of(&error) == Some(Refusal::SignedOut) => return,
-            Err(error) => log::debug!("account: the connection ended: {error:#}"),
-            Ok(()) => {}
+        });
+        let ended = tokio::select! {
+            ended = connection => Some(ended),
+            () = hurry.notified() => None,
+        };
+        if opened.is_some() {
+            there = Instant::now();
         }
-        let lasted = opened.is_some_and(|since: Instant| since.elapsed() >= LASTING);
-        wait = match lasted {
-            true => SOON,
-            false => {
-                // a short gap goes unnoticed, and a longer one leaves nothing to rely on
-                tell(News::Elsewhere(None));
-                tell(News::Devices(Vec::new()));
-                tell(News::History);
-                (wait * 2).min(EVERY)
+        match ended {
+            None => {
+                wait = SOON;
+                continue;
             }
+            Some(Err(error)) if Refusal::of(&error) == Some(Refusal::SignedOut) => return,
+            Some(Err(error)) => log::debug!("account: the connection ended: {error:#}"),
+            Some(Ok(())) => {}
+        }
+        if opened.is_none() {
+            tell(News::History);
+        }
+        wait = match opened.is_some_and(|since: Instant| since.elapsed() >= LASTING) {
+            true => SOON,
+            false => (wait * 2).min(EVERY),
+        };
+        let waited = async {
+            // a short gap goes unnoticed, and a longer one leaves nothing to rely on
+            let left = GONE.saturating_sub(there.elapsed());
+            if left <= wait {
+                sleep(left).await;
+                // in this order, since a device that is out of reach may well play on
+                tell(News::Devices(Vec::new()));
+                tell(News::Elsewhere(None));
+            }
+            sleep(wait.saturating_sub(left)).await;
         };
         tokio::select! {
-            () = sleep(wait) => {}
+            () = waited => {}
             () = hurry.notified() => wait = SOON,
         }
     }
@@ -84,12 +113,19 @@ pub async fn follow(member: &Member, kind: &str, hurry: &Notify, mut tell: impl 
 
 /// Opens one connection and tells its news until it ends.
 async fn listen(member: &Member, kind: &str, mut tell: impl FnMut(News)) -> Result<()> {
-    let asked = signed(member, Method::GET, "/api/live", |request| {
-        request.query(&[("kind", kind)]).timeout(FOREVER)
+    let asked = http()
+        .get(format!("{}/api/live", member.server))
+        .bearer_auth(&member.token)
+        .query(&[("kind", kind)])
+        .timeout(FOREVER);
+    let asked = send(asked, |status| {
+        note(&member.server, status != StatusCode::NOT_FOUND);
+        (status == StatusCode::UNAUTHORIZED).then_some(Refusal::SignedOut)
     });
     let mut answer = timeout(PATIENCE, asked)
         .await
         .context("the server does not answer")??;
+    note(&member.server, true);
     tell(News::Open);
     let mut events = Events::default();
     loop {
@@ -122,6 +158,24 @@ async fn listen(member: &Member, kind: &str, mut tell: impl FnMut(News)) -> Resu
             }
         }
     }
+}
+
+/// The servers that turned out to be from before devices could see each other.
+static OLD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Keeps whether `server` has open connections at all.
+fn note(server: &str, connects: bool) {
+    let mut old = OLD.lock().unwrap_or_else(PoisonError::into_inner);
+    match connects {
+        true => old.remove(server),
+        false => old.insert(server.to_owned()),
+    };
+}
+
+/// Whether `server` is too old to know of paused songs, as far as the last try to connect told.
+pub(crate) fn is_old(server: &str) -> bool {
+    let old = OLD.lock().unwrap_or_else(PoisonError::into_inner);
+    old.contains(server)
 }
 
 /// Passes `orders` on one after another, each to the device it names, until the sender is gone. Of the steps
@@ -170,11 +224,18 @@ fn replaces(later: &Order, before: &Order) -> bool {
     )
 }
 
-/// Has the device `to` do something. It fails when that device is not connected any more.
+/// Has the device `to` do something. It fails with [`Refusal::Away`] when that device is not connected
+/// any more.
 pub async fn order(member: &Member, to: i64, order: Order) -> Result<()> {
     let ordered = Ordered { to, order };
-    signed(member, Method::POST, "/api/playing/order", |request| {
-        request.json(&ordered)
+    let request = http()
+        .post(format!("{}/api/playing/order", member.server))
+        .bearer_auth(&member.token)
+        .json(&ordered);
+    send(request, |status| match status {
+        StatusCode::UNAUTHORIZED => Some(Refusal::SignedOut),
+        StatusCode::NOT_FOUND => Some(Refusal::Away),
+        _ => None,
     })
     .await?;
     Ok(())
@@ -228,7 +289,116 @@ impl Events {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+
     use super::*;
+
+    /// A server that waits for the test to answer its connections, and somebody signed in there.
+    async fn server() -> (TcpListener, Member) {
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let member = Member {
+            server: format!("http://{}", listener.local_addr().unwrap()),
+            token: "token".into(),
+            name: "ada".into(),
+            email: "ada@example.com".into(),
+            face: None,
+        };
+        (listener, member)
+    }
+
+    /// Answers the next request with `answer` and leaves the connection open.
+    async fn answer(listener: &TcpListener, answer: &str) -> TcpStream {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert!(stream.read(&mut [0; 4096]).await.unwrap() > 0);
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        stream
+    }
+
+    #[tokio::test]
+    async fn a_network_that_changed_has_a_standing_connection_opened_again() {
+        const LIVE: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+        let (listener, member) = server().await;
+        let (hurry, opened) = (Notify::new(), Notify::new());
+        // from before the first connection, which it does not break
+        hurry.notify_one();
+        let following = follow(&member, "phone", &hurry, |news| {
+            if news == News::Open {
+                opened.notify_one();
+            }
+        });
+        let serving = async {
+            let first = answer(&listener, LIVE).await;
+            opened.notified().await;
+            let early = timeout(Duration::from_millis(200), listener.accept()).await;
+            assert!(early.is_err(), "the first connection was given up");
+            hurry.notify_one();
+            let second = timeout(Duration::from_secs(10), answer(&listener, LIVE)).await;
+            assert!(second.is_ok(), "the old connection was held on to");
+            drop(first);
+        };
+        tokio::select! {
+            () = following => panic!("nobody was signed out"),
+            () = serving => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_network_gets_a_new_connection_for_every_request() {
+        const DONE: &str = "HTTP/1.1 204 No Content\r\n\r\n";
+        let (listener, member) = server().await;
+        let (taken, _old) = tokio::join!(take(&member), answer(&listener, DONE));
+        taken.unwrap();
+        crate::reconnect();
+        // nobody answers on the old connection, which is still open
+        let again = async { tokio::join!(take(&member), answer(&listener, DONE)).0 };
+        let again = timeout(Duration::from_secs(10), again).await;
+        assert!(again.is_ok_and(|taken| taken.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn only_a_long_gap_leaves_no_device_to_rely_on() {
+        const LIVE: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+        let (listener, member) = server().await;
+        let (hurry, opened, told) = (Notify::new(), Notify::new(), Notify::new());
+        let mut gone = false;
+        let following = follow(&member, "phone", &hurry, |news| match news {
+            News::Open => opened.notify_one(),
+            News::Devices(devices) => gone = devices.is_empty(),
+            News::Elsewhere(None) => {
+                assert!(gone, "a device that is out of reach counts as silent");
+                told.notify_one();
+            }
+            _ => {}
+        });
+        let serving = async {
+            drop(answer(&listener, LIVE).await);
+            opened.notified().await;
+            // from here on every try fails
+            drop(listener);
+            tokio::time::pause();
+            let broke = Instant::now();
+            told.notified().await;
+            broke.elapsed()
+        };
+        let gap = tokio::select! {
+            () = following => panic!("nobody was signed out"),
+            gap = serving => gap,
+        };
+        assert!(gap >= GONE - SOON, "gone after {gap:?}");
+    }
+
+    #[tokio::test]
+    async fn a_server_without_open_connections_is_known_as_an_old_one() {
+        let (listener, member) = server().await;
+        let missing = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+        let (ended, _stream) =
+            tokio::join!(listen(&member, "phone", |_| {}), answer(&listener, missing));
+        assert!(ended.is_err() && is_old(&member.server));
+    }
 
     #[test]
     fn events_are_read_from_any_pieces() {

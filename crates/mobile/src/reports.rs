@@ -46,9 +46,6 @@ pub(crate) trait Scrobblers: Send + Sync {
     fn judged(&self, id: &str, account: &Account, outcome: &anyhow::Result<()>) -> bool;
 }
 
-/// Tells the listener's Sonora account what plays, or that nothing does.
-pub(crate) type Teller = Arc<dyn Fn(account::Now) + Send + Sync>;
-
 /// One state report on its way to the provider that served the song.
 type Reported = (Arc<dyn MusicApi>, String, Report, Duration);
 
@@ -62,11 +59,11 @@ struct Heard {
     api: Arc<dyn MusicApi>,
     /// The listen it makes, or nothing for a song without a name or an artist.
     play: Option<Play>,
-    /// The song as the Sonora account is told of it.
-    song: account::Song,
     at: SystemTime,
     /// Whether it was last reported as playing or as paused.
     playing: Option<bool>,
+    /// Whether it loads again since then, which held its position up.
+    held_up: bool,
     /// When the provider last heard of it.
     told: Instant,
     /// Whether the provider was told that it counts as a listen.
@@ -160,9 +157,6 @@ impl Judge {
 pub(crate) struct Reports {
     judge: Judge,
     backlog: Backlog,
-    teller: Teller,
-    /// Whether the Sonora account was last told that a song plays.
-    told: bool,
     heard: Option<Heard>,
     /// The services that were linked since the start.
     lines: HashMap<&'static str, Line>,
@@ -175,11 +169,8 @@ impl Reports {
         scrobblers: Arc<dyn Scrobblers>,
         backlog: Backlog,
         listener: Arc<dyn Listener>,
-        teller: Teller,
     ) -> Self {
         Self {
-            teller,
-            told: false,
             judge: Judge {
                 scrobblers,
                 listener,
@@ -191,26 +182,16 @@ impl Reports {
         }
     }
 
-    #[cfg(test)]
-    pub fn tell_with(&mut self, teller: Teller) {
-        self.teller = teller;
-    }
-
     /// Reports that start over without a play under way. What waits to be sent stays.
     pub fn anew(self) -> Self {
-        let mut fresh = Self::new(
-            self.judge.scrobblers,
-            self.backlog,
-            self.judge.listener,
-            self.teller,
-        );
+        let mut fresh = Self::new(self.judge.scrobblers, self.backlog, self.judge.listener);
         attempt(|| fresh.changed());
         fresh
     }
 
     /// Notes that a song is heard. The one already noted goes on, so a pause does not make another
-    /// play of it.
-    pub fn begin(&mut self, slug: &str, signed: &Signed, track: &Track) {
+    /// play of it. `began` is when the history says the play began, in milliseconds since 1970.
+    pub fn begin(&mut self, slug: &str, signed: &Signed, track: &Track, began: Option<i64>) {
         let Some(id) = track.provider_id() else {
             return;
         };
@@ -221,15 +202,18 @@ impl Reports {
         {
             return;
         }
-        let at = SystemTime::now();
+        let at = began.and_then(|began| u64::try_from(began).ok());
+        let at = at.map_or_else(SystemTime::now, |began| {
+            SystemTime::UNIX_EPOCH + Duration::from_millis(began)
+        });
         self.heard = Some(Heard {
             slug: slug.to_owned(),
             id: id.to_owned(),
             api: signed.api.clone(),
             play: listen(track, at, source(track, signed)),
-            song: account::song(slug, track),
             at,
             playing: None,
+            held_up: false,
             told: Instant::now(),
             counted: false,
             sent: HashSet::new(),
@@ -237,20 +221,23 @@ impl Reports {
     }
 
     /// Follows the song after every change. `playing` is nothing while it loads, `jumped` says that
-    /// a seek landed, `relined` that the queue changed, and `listened` is how long it was heard so far. `more` is what
-    /// else the Sonora account is told of it.
+    /// a seek landed and `listened` is how long it was heard so far.
     pub fn follow(
         &mut self,
         playing: Option<bool>,
-        (jumped, relined): (bool, bool),
+        jumped: bool,
         position: Duration,
         listened: Duration,
-        more: impl FnOnce() -> account::Playing,
     ) {
-        let (Some(heard), Some(playing)) = (&mut self.heard, playing) else {
+        let Some(heard) = &mut self.heard else {
             return;
         };
-        if heard.playing != Some(playing) || jumped {
+        let Some(playing) = playing else {
+            heard.held_up = true;
+            return;
+        };
+        let held_up = std::mem::take(&mut heard.held_up) && playing;
+        if heard.playing != Some(playing) || jumped || held_up {
             heard.playing = Some(playing);
             self.report(
                 if playing {
@@ -260,10 +247,7 @@ impl Reports {
                 },
                 position,
             );
-            self.show(playing, position);
-            self.tell(playing, position, more());
-        } else if relined {
-            self.tell(playing, position, more());
+            self.show(playing.then_some(position));
         } else if playing && heard.told.elapsed() >= BEAT {
             self.report(Report::Progress, position);
         }
@@ -323,12 +307,9 @@ impl Reports {
         self.hide();
     }
 
-    /// Takes back what the Sonora account and the services show.
+    /// Takes back what the services show.
     fn hide(&mut self) {
         self.lines.values_mut().for_each(Line::hide);
-        if std::mem::take(&mut self.told) {
-            (self.teller)(account::Now::Over);
-        }
     }
 
     /// Drops the play under way without a word to its provider when it is of `slug`, which signed
@@ -378,9 +359,8 @@ impl Reports {
     }
 
     /// Shows the play to the services at a position, or takes it back.
-    fn show(&mut self, playing: bool, position: Duration) {
+    fn show(&mut self, position: Option<Duration>) {
         let Some(heard) = &self.heard else { return };
-        let position = playing.then_some(position);
         let telling = heard
             .play
             .as_ref()
@@ -398,22 +378,6 @@ impl Reports {
                 _ => line.hide(),
             }
         }
-    }
-
-    /// Tells the Sonora account where the song is, with what `more` says of the queue.
-    fn tell(&mut self, playing: bool, position: Duration, more: account::Playing) {
-        let Some(heard) = &self.heard else { return };
-        self.told = true;
-        let told = Box::new(account::Playing {
-            song: Some(heard.song.clone()),
-            position_ms: position.as_millis() as u64,
-            paused: !playing,
-            ..more
-        });
-        (self.teller)(match playing {
-            true => account::Now::Playing(told),
-            false => account::Now::Paused(told),
-        });
     }
 
     fn report(&mut self, report: Report, position: Duration) {

@@ -7,9 +7,11 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
+use music::connect::Shuffle;
+
 use super::{
     Command, Handle, LONGEST_COUNT, Origin, Playback, Queue, QueuedAs, RESTART_AFTER, Repeat,
-    Shown, Sleep, SleepTimer, Status, Stock, millis,
+    Shown, Sleep, SleepTimer, Status, Stock, handed, millis, repeated,
 };
 use crate::models::Track;
 use crate::session::Accounts;
@@ -114,12 +116,12 @@ impl Handle {
     /// it comes back in what the player tells from then on. What only the player can know, such as
     /// where a queue starts over, stays as it was until then.
     pub fn tap(&self, command: Command) -> Playback {
-        if self.stage.away().is_some() {
-            self.taps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if !self.stage.takes(&command) {
-                // it is about the phone, which nothing on the stage tells of
-                self.send_own(command);
-            }
+        if self.passes_on(&command) {
+            return self.playback();
+        }
+        if self.stage.is_away() {
+            // it is about the phone, which nothing on the stage tells of
+            self.send_own(command);
             return self.playback();
         }
         let mut shown = self.shown();
@@ -270,22 +272,34 @@ impl Handle {
                 index,
                 origin,
             } => return self.start(playback, slug, tracks, *index, origin, at),
-            Command::Continue {
-                slug,
-                tracks,
-                at: place,
-                ..
-            } => {
-                let same = playback.track.as_ref().is_some_and(|shown| {
-                    let id = tracks.first().and_then(music::Track::provider_id);
-                    shown.provider == *slug && Some(shown.id.as_str()) == id
-                });
-                let at = match same {
-                    true => self.foresee(shown, playback, at, &Command::Resume),
-                    false => self.start(playback, slug, tracks, 0, &None, at),
+            Command::Receive(handed) => {
+                let state = &handed.state;
+                let row = state.track.as_ref();
+                let current = row.and_then(|row| handed.songs.get(&row.id));
+                let Some(current) = current.filter(|track| track.playable) else {
+                    return at;
                 };
-                playback.position_ms = millis(*place);
-                return at;
+                let track = self.accounts.copier(&handed.slug).track(current);
+                let same = playback.track.as_ref().is_some_and(|shown| {
+                    (&shown.provider, &shown.id) == (&track.provider, &track.id)
+                });
+                match same {
+                    true if !playback.wants_play() => playback.status = Status::Loading,
+                    true => {}
+                    false => playback.turn(track),
+                }
+                if !state.playing {
+                    playback.status = Status::Paused;
+                }
+                playback.position_ms = millis(state.live_position());
+                playback.shuffle = (state.shuffle).map_or(playback.shuffle, Shuffle::shuffles);
+                playback.repeat = state.repeat.map_or(playback.repeat, repeated);
+                playback.has_previous = !state.previous.is_empty();
+                playback.has_next = !state.upcoming.is_empty() || playback.repeat == Repeat::All;
+                let context = state.context.as_ref();
+                playback.origin =
+                    context.map(|context| handed::called(context, state, Some(current), None));
+                return None;
             }
             Command::PlayAny {
                 slug,

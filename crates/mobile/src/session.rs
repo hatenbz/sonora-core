@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use account::connect::Login;
 use anyhow::{Context as _, Result};
 use futures::future::{AbortHandle, Abortable, Aborted};
 use music::features::Profiles;
@@ -263,6 +264,11 @@ fn own_page(slug: &str, session: &ProviderSession) -> Option<AccountCard> {
     })
 }
 
+/// What an account goes by among the listener's devices, which the desktop reads the same way.
+fn account_key(profile: &music::UserProfile) -> &str {
+    profile.page.as_deref().unwrap_or(&profile.id)
+}
+
 /// The tracks handed to the app, kept whole so a play request can name them by id alone.
 #[derive(Default)]
 struct Pool {
@@ -292,6 +298,8 @@ pub(crate) struct Accounts {
     away: Mutex<HashMap<String, Account>>,
     /// Those of them whose first `restore` has not ended.
     opening: Mutex<HashSet<String>>,
+    /// What each account goes by among the listener's devices, by slug. See [`account_key`].
+    keys: Mutex<HashMap<String, String>>,
     /// What plays the downloads of an account that is away.
     offline: Mutex<HashMap<String, Arc<dyn PlaybackFactory>>>,
     /// The devices of the accounts that may have to play on one.
@@ -366,6 +374,7 @@ impl Accounts {
             departures: Mutex::default(),
             away: Mutex::default(),
             opening: Mutex::default(),
+            keys: Mutex::default(),
             offline: Mutex::default(),
             networks: Mutex::default(),
             changes: watch::Sender::new(0),
@@ -734,7 +743,9 @@ impl Accounts {
                 session.playback.as_ref(),
             ),
         };
-        self.remember_account(&account);
+        let key = account_key(&session.profile);
+        self.remember_account(&account, key);
+        held(&self.keys).insert(slug.to_owned(), key.to_owned());
         if let Some(history) = self.history.get() {
             history.claim(slug, &session.profile.id);
         }
@@ -882,6 +893,7 @@ impl Accounts {
         self.settings.forget(slug);
         held(&self.away).remove(slug);
         held(&self.opening).remove(slug);
+        held(&self.keys).remove(slug);
         held(&self.offline).remove(slug);
         if let Some(network) = held(&self.networks).remove(slug) {
             network.retire();
@@ -898,19 +910,66 @@ impl Accounts {
         }
     }
 
-    /// The account signed in here that can play what the account `slug` of another device does: the one of
-    /// the same slug, or else another one with the same service.
-    pub fn slug_like(&self, slug: &str) -> Option<String> {
-        let signed = held(&self.signed);
-        if signed.contains_key(slug) {
-            return Some(slug.to_owned());
-        }
-        let mut same: Vec<_> = signed
-            .keys()
-            .filter(|own| account::same_service(own, slug))
+    /// Every account the phone is signed in to, with its slug, as the listener's other devices compare it. One
+    /// whose service is out of reach counts too, and a guest session does not.
+    pub fn logins(&self) -> Vec<(String, Login)> {
+        self.providers()
+            .iter()
+            .filter(|provider| provider.stored() && self.has(provider.slug()))
+            .map(|provider| (provider.slug().to_owned(), self.login_of(provider.as_ref())))
+            .collect()
+    }
+
+    /// The account `slug` as the listener's other devices compare it, or nothing when nobody is signed in there.
+    pub fn login(&self, slug: &str) -> Option<Login> {
+        let provider = self.provider(slug).ok()?;
+        self.has(slug).then(|| self.login_of(provider.as_ref()))
+    }
+
+    fn login_of(&self, provider: &dyn MusicProvider) -> Login {
+        let Some(id) = held(&self.keys).get(provider.slug()).cloned() else {
+            return Login::unknown(provider.kind());
+        };
+        let identities = provider.identities();
+        let identity = identities.iter().find(|identity| identity.active);
+        let identity = identity.map(|identity| identity.account.id.as_str());
+        Login::new(
+            provider.kind(),
+            &id,
+            identity,
+            provider.location().as_deref(),
+        )
+    }
+
+    /// The account here that plays music of `login`, or of the service of the slug `provider` when an older app
+    /// does not say whose it is. The one on show goes first.
+    pub fn slot_for(&self, login: Option<&Login>, provider: &str) -> Option<String> {
+        let slots: Vec<_> = self
+            .providers()
+            .iter()
+            .filter(|own| self.has(own.slug()))
+            .map(|own| (own.slug().to_owned(), self.login_of(own.as_ref())))
+            .filter(|(slug, own)| match login {
+                Some(login) => own.fits(login),
+                None => account::same_service(slug, provider),
+            })
             .collect();
-        same.sort_unstable();
-        same.first().map(|slug| slug.to_string())
+        let shown = self.shown();
+        // an account not opened yet can be any, so the one that is known to be right goes before it
+        let slot = slots
+            .iter()
+            .find(|(slug, _)| Some(slug) == shown.as_ref())
+            .or_else(|| slots.iter().find(|(_, own)| Some(own) == login))
+            .or_else(|| slots.iter().find(|(slug, _)| slug == provider))
+            .or_else(|| slots.first())?;
+        Some(slot.0.clone())
+    }
+
+    /// The name of the service of this `kind`.
+    pub fn service_name(&self, kind: &str) -> Option<&'static str> {
+        let providers = held(&self.providers);
+        let provider = providers.iter().find(|provider| provider.kind() == kind)?;
+        Some(provider.name())
     }
 
     /// Something that copies models of `slug` for the app and remembers every track it copies.

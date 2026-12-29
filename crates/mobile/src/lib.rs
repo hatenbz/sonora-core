@@ -358,7 +358,11 @@ impl Sonora {
             caches,
             &offline,
         );
-        let following = Arc::new(sonora_account::Following::open(history.clone()));
+        let (outbox, errands) = player::far::Outbox::new();
+        let following = Arc::new(sonora_account::Following::open(
+            history.clone(),
+            outbox.clone(),
+        ));
         let (syncing, telling) = (following.clone(), following.clone());
         runtime.spawn(async move {
             guard::lasting("the history sync", || syncing.keep_up()).await;
@@ -377,13 +381,11 @@ impl Sonora {
             })
             .await;
         });
-        let (orders, incoming) = tokio::sync::mpsc::unbounded_channel();
-        let (sending, incoming) = (following.clone(), tokio::sync::Mutex::new(incoming));
+        let (sending, errands) = (following.clone(), tokio::sync::Mutex::new(errands));
         runtime.spawn(async move {
-            let send = || sending.send_orders(&incoming);
+            let send = || sending.run_errands(&errands);
             guard::lasting("the orders for other devices", send).await;
         });
-        let teller = following.clone();
         let player = player::start(
             runtime.handle(),
             accounts.clone(),
@@ -397,21 +399,12 @@ impl Sonora {
                 }),
                 reports::Backlog::open(data.join("scrobbles.json")),
                 listener.clone(),
-                Arc::new(move |playing| teller.plays(playing)),
             ),
-            (listener, orders),
+            (listener, outbox),
         );
-        let (pauser, warmer) = (player.clone(), player.clone());
-        let (signed, link) = (accounts.clone(), network.clone());
+        let link = network.clone();
         following.take_hands(sonora_account::Hands {
-            pause: Box::new(move || pauser.send_own(player::Command::Aside)),
-            warm: Box::new(move |song| {
-                let slug = signed.slug_like(&song.provider);
-                let id = account::track(song).id;
-                if let (Some(slug), Some(id), false) = (slug, id, link.link().metered) {
-                    warmer.send_own(player::Command::Warm { slug, id });
-                }
-            }),
+            metered: Box::new(move || link.link().metered),
             player: player.clone(),
         });
         log::info!(
