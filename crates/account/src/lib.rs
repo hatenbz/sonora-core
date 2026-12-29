@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use archive::history::Store;
 use music::cover::is_public;
-use music::{ArtistRef, ItemId, Track, TrackId, credentials, picture, tls};
+use music::{ArtistRef, Isrc, ItemId, Track, TrackId, credentials, picture, tls};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use wire::{Artist, AskCode, Enter, Entered, Synced};
@@ -257,7 +257,12 @@ pub fn song(provider: &str, track: &Track) -> Song {
             .map(str::to_owned),
         duration_ms: track.duration.as_millis() as u64,
         explicit: track.explicit,
-        ..Song::default()
+        isrc: track
+            .meta
+            .isrc
+            .as_deref()
+            .and_then(Isrc::read)
+            .map(String::from),
     }
 }
 
