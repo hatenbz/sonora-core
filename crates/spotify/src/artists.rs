@@ -86,23 +86,36 @@ pub async fn artist(session: &Session, artist_id: &str) -> Result<Artist> {
     })
 }
 
-/// Loads the remaining releases after the artist overview appears.
+/// Loads the remaining releases after the artist overview appears, and the related artists beside
+/// them. The previews carry releases only, so neither read holds the other up.
 pub async fn catalogue(
+    session: &Session,
+    artist_id: &str,
+    top_tracks: Vec<Track>,
+    preview: Option<tokio::sync::mpsc::Sender<ArtistCatalogue>>,
+) -> Result<ArtistCatalogue> {
+    let (catalogue, similar) = tokio::join!(
+        releases_catalogue(session, artist_id, top_tracks, preview),
+        similar_artists(session, artist_id),
+    );
+    let similar = similar.unwrap_or_else(|error| {
+        log::warn!("spotify: cannot read the artists related to {artist_id}: {error:#}");
+        Vec::new()
+    });
+    Ok(ArtistCatalogue {
+        similar,
+        ..catalogue?
+    })
+}
+
+/// Loads the remaining releases, handing the first batch of a long discography to `preview`.
+async fn releases_catalogue(
     session: &Session,
     artist_id: &str,
     top_tracks: Vec<Track>,
     mut preview: Option<tokio::sync::mpsc::Sender<ArtistCatalogue>>,
 ) -> Result<ArtistCatalogue> {
-    let (artist, similar) = tokio::join!(metadata(session, artist_id), async {
-        match similar_artists(session, artist_id).await {
-            Ok(similar) => similar,
-            Err(error) => {
-                log::warn!("spotify: cannot read the artists related to {artist_id}: {error:#}");
-                Vec::new()
-            }
-        }
-    });
-    let artist = artist?;
+    let artist = metadata(session, artist_id).await?;
     let releases = release_uris(&artist);
     let own: HashSet<_> = releases.iter().map(String::as_str).collect();
     let appearances = group_uris(&artist.appears_on_group)
@@ -125,14 +138,10 @@ pub async fn catalogue(
         if uris.len() > albums::ALBUM_BATCH
             && let Some(preview) = preview.take()
         {
-            let mut catalogue = catalogue_from(&releases, &appearances, &known, Vec::new());
-            catalogue.similar.clone_from(&similar);
-            let _ = preview.try_send(catalogue);
+            let _ = preview.try_send(catalogue_from(&releases, &appearances, &known, Vec::new()));
         }
     }
-    let mut catalogue = catalogue_from(&releases, &appearances, &known, top_tracks);
-    catalogue.similar = similar;
-    Ok(catalogue)
+    Ok(catalogue_from(&releases, &appearances, &known, top_tracks))
 }
 
 /// The artists Spotify lists as related to this one, hydrated for the rail.
