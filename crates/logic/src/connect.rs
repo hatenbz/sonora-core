@@ -96,6 +96,8 @@ pub enum Shifting {
     Skip,
     /// Starts a track playing, so its play state stands over the reported one.
     Play,
+    /// Changes what comes after the track and leaves everything else alone.
+    Edit,
 }
 
 impl Shift {
@@ -103,6 +105,12 @@ impl Shift {
     /// start. Otherwise the device has to have measured, after the ask, a position between the
     /// asked one and where the asked clock has run to, so a seek it carried out late still counts.
     pub fn landed(&self, reported: &Snapshot) -> bool {
+        if self.kind == Shifting::Edit {
+            // a report names only the first songs, and it knows an added one by a uid of its own
+            let moved_on = current_id(reported) != current_id(&self.state);
+            let mut rows = reported.upcoming.iter().zip(&self.state.upcoming);
+            return moved_on || rows.all(|(there, asked)| there.id == asked.id);
+        }
         if current_id(reported) != current_id(&self.state) {
             return false;
         }
@@ -120,10 +128,16 @@ impl Shift {
 
     /// The report with the asked track, queue and position drawn over it.
     pub fn over(&self, reported: &Arc<Snapshot>) -> Arc<Snapshot> {
+        if self.kind == Shifting::Edit {
+            return Arc::new(Snapshot {
+                upcoming: self.state.upcoming.clone(),
+                ..(**reported).clone()
+            });
+        }
         Arc::new(Snapshot {
             playing: match self.kind {
                 Shifting::Play => self.state.playing,
-                Shifting::Seek | Shifting::Skip => reported.playing,
+                Shifting::Seek | Shifting::Skip | Shifting::Edit => reported.playing,
             },
             volume: reported.volume,
             shuffle: reported.shuffle,

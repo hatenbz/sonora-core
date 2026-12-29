@@ -253,6 +253,7 @@ impl Session {
             .unwrap_or_else(|| client.clone());
         Device {
             id: self.id.clone(),
+            unit: self.device_id.clone(),
             name: match client.is_empty() || name == client {
                 true => name,
                 false => format!("{client} on {name}"),

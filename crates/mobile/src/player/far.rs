@@ -173,6 +173,7 @@ impl Stage {
                 id: found.id,
                 name: found.device.clone(),
                 kind: String::new(),
+                about: None,
             });
             if found.playing && !busy && (fresh || !went_on) {
                 state.chosen = Some(device);
@@ -308,6 +309,7 @@ impl Stage {
                     shuffle: false,
                     repeat: repeat_there(own.repeat),
                     volume: None,
+                    details: None,
                 },
                 since: Instant::now(),
                 ours: true,
@@ -349,6 +351,7 @@ impl Stage {
             position_ms,
             shuffled: false,
             began: view.state.began,
+            state: None,
         };
         self.orders.send((view.state.id, order)).ok();
     }
@@ -553,16 +556,25 @@ fn order(command: &Command, view: Option<&View>) -> Option<Order> {
         },
         Command::Jump(uid) => {
             let (place, track) = placed(uid)?;
-            Order::Jump { place, track }
+            Order::Jump {
+                place,
+                track,
+                uid: None,
+            }
         }
         Command::Remove(uid) => {
             let (place, track) = placed(uid)?;
-            Order::Remove { place, track }
+            Order::Remove {
+                place,
+                track,
+                uid: None,
+            }
         }
         Command::Move(from, gap) => Order::Move {
             from: *from,
             gap: *gap,
             track: next?.get(*from)?.track.clone(),
+            uid: None,
         },
         Command::ClearUpcoming => Order::Clear,
         Command::Play {
@@ -579,6 +591,7 @@ fn order(command: &Command, view: Option<&View>) -> Option<Order> {
                 position_ms: 0,
                 shuffled: false,
                 began: None,
+                state: None,
             }
         }
         Command::PlayAny {
@@ -593,6 +606,7 @@ fn order(command: &Command, view: Option<&View>) -> Option<Order> {
             position_ms: 0,
             shuffled: *shuffled,
             began: None,
+            state: None,
         },
         Command::Radio(tuned) => Order::Start {
             songs: songs(&tuned.slug, &tuned.opener),
@@ -600,10 +614,12 @@ fn order(command: &Command, view: Option<&View>) -> Option<Order> {
             position_ms: 0,
             shuffled: false,
             began: None,
+            state: None,
         },
         Command::Complete { slug, rest, .. } => Order::Queue {
             songs: songs(slug, &rest[..rest.len().min(AHEAD)]),
             spot: Spot::Last,
+            gap: None,
         },
         Command::Place {
             slug,
@@ -616,6 +632,10 @@ fn order(command: &Command, view: Option<&View>) -> Option<Order> {
                 QueuePlacement::Next | QueuePlacement::Gap(0) => Spot::Next,
                 QueuePlacement::End => Spot::End,
                 QueuePlacement::Last | QueuePlacement::Gap(_) => Spot::Last,
+            },
+            gap: match placement {
+                QueuePlacement::Gap(gap) => Some(*gap),
+                _ => None,
             },
         },
         _ => return None,
@@ -699,7 +719,7 @@ fn foresee(state: &mut State, id: i64, order: &Order, at: u64) {
             there.next.insert(gap.min(there.next.len()), song);
         }
         Order::Clear => there.next.clear(),
-        Order::Queue { songs, spot } => {
+        Order::Queue { songs, spot, .. } => {
             let place = match spot {
                 Spot::Next | Spot::End => 0,
                 Spot::Last => there.next.len(),
@@ -835,8 +855,12 @@ impl Handle {
             Order::Seek { position_ms } => Some(Command::Seek(Duration::from_millis(position_ms))),
             Order::Shuffle { on } => Some(Command::Shuffle(on)),
             Order::Repeat { repeat } => Some(Command::Repeat(repeat_here(repeat))),
-            Order::Jump { place: at, track } => place(at, &track).map(Command::Jump),
-            Order::Remove { place: at, track } => place(at, &track).map(Command::Remove),
+            Order::Jump {
+                place: at, track, ..
+            } => place(at, &track).map(Command::Jump),
+            Order::Remove {
+                place: at, track, ..
+            } => place(at, &track).map(Command::Remove),
             Order::Move { from, gap, .. } => Some(Command::Move(from, gap)),
             Order::Clear => Some(Command::ClearUpcoming),
             Order::Start {
@@ -845,6 +869,7 @@ impl Handle {
                 position_ms,
                 shuffled,
                 began,
+                ..
             } => tracks(&songs).and_then(|(slug, mut tracks)| {
                 if index >= tracks.len() {
                     return None;
@@ -871,16 +896,19 @@ impl Handle {
                     },
                 })
             }),
-            Order::Queue { songs, spot } => tracks(&songs).map(|(slug, tracks)| Command::Place {
-                slug,
-                tracks,
-                origin: None,
-                placement: match spot {
-                    Spot::Next => QueuePlacement::Next,
-                    Spot::End => QueuePlacement::End,
-                    Spot::Last => QueuePlacement::Last,
-                },
-            }),
+            Order::Queue { songs, spot, gap } => {
+                tracks(&songs).map(|(slug, tracks)| Command::Place {
+                    slug,
+                    tracks,
+                    origin: None,
+                    placement: match (gap, spot) {
+                        (Some(gap), _) => QueuePlacement::Gap(gap),
+                        (None, Spot::Next) => QueuePlacement::Next,
+                        (None, Spot::End) => QueuePlacement::End,
+                        (None, Spot::Last) => QueuePlacement::Last,
+                    },
+                })
+            }
             // the app sets the volume of the phone
             Order::Volume { .. } | Order::Unknown => None,
         };

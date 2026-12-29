@@ -3,6 +3,7 @@
 //! in, or none. No UI toolkit underneath.
 
 mod browser;
+pub mod connect;
 mod live;
 mod now;
 
@@ -20,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use wire::{AskCode, Enter, Entered, Synced};
 
 pub use browser::Browser;
-pub use live::{News, follow, order, take};
+pub use live::{News, follow, introduce, order, pass_orders, take};
 pub use now::{GAP, Now, Told, pass_on};
 pub use wire::{Artist, Device, Elsewhere, MOST_NEXT, Order, Playing, Repeat, Song, Spot};
 

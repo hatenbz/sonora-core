@@ -42,6 +42,7 @@ fn connected(rig: &Rig) -> (Handle, Arc<Stage>, UnboundedReceiver<(i64, Order)>)
         id: DESK,
         name: "Sonora on desk".into(),
         kind: "computer".into(),
+        about: None,
     }]);
     (handle, stage, sent)
 }
@@ -136,6 +137,7 @@ async fn the_phone_does_what_another_device_asks() {
         position_ms: 0,
         shuffled: false,
         began: None,
+        state: None,
     });
     let command = rig.incoming.try_recv().unwrap();
     rig.send(command).sounds();
@@ -143,6 +145,7 @@ async fn the_phone_does_what_another_device_asks() {
     handle.obey(Order::Jump {
         place: 0,
         track: "c".into(),
+        uid: None,
     });
     let command = rig.incoming.try_recv().unwrap();
     rig.send(command);
