@@ -1,10 +1,11 @@
-//! Names cut to a length that can be drawn. A file's tags, a session member and a server on the
-//! listener's own network can call a song anything, and measuring a name of a few hundred kilobytes
-//! made of combining marks holds the window for minutes, again at each launch while it is saved.
+//! Names cut to a length that can be drawn. A file's tags, a session member, a published lyrics
+//! sheet and a server on the listener's own network can call a song anything, and measuring a name
+//! of a few hundred kilobytes made of combining marks holds the window for minutes, again at each
+//! launch while it is saved.
 
 use std::sync::Arc;
 
-use crate::{Album, ArtistRef, Playlist, SavedArtist, Track};
+use crate::{Album, ArtistRef, Credit, LyricsHit, Playlist, SavedArtist, Track};
 
 /// The most bytes a name keeps, as the official session server allows.
 const LONGEST: usize = 1024;
@@ -104,6 +105,34 @@ impl SavedArtist {
     }
 }
 
+impl Credit {
+    /// The credit with its texts cut to a length that can be drawn.
+    pub fn fitted(mut self) -> Self {
+        name(&mut self.name);
+        name(&mut self.role);
+        self
+    }
+}
+
+impl LyricsHit {
+    /// The hit with every name on it cut to a length that can be drawn. The sheet itself stays as
+    /// it is.
+    pub fn fitted(mut self) -> Self {
+        name(&mut self.title);
+        name(&mut self.artist);
+        self.album.iter_mut().for_each(name);
+        list(&mut self.writers);
+        if let Some(submitter) = self
+            .attribution
+            .as_mut()
+            .and_then(|attribution| attribution.submitter.as_mut())
+        {
+            name(&mut submitter.name);
+        }
+        self
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,12 +149,19 @@ mod tests {
             subtitle_len: 40_000,
             artists: endless.as_str().into(),
             artist_refs: vec![artist; 500].into(),
-            genres: vec![endless; 500],
+            genres: vec![endless.clone(); 500],
             ..Track::default()
         }
         .fitted();
         assert!(track.name.len() <= LONGEST && track.artists.len() <= LONGEST);
         assert_eq!(track.subtitle_len, 0);
+        let credit = Credit {
+            name: endless.clone(),
+            role: endless,
+            ..Credit::default()
+        }
+        .fitted();
+        assert!(credit.name.len() <= LONGEST && credit.role.len() <= LONGEST);
         assert_eq!((track.artist_refs.len(), track.genres.len()), (MOST, MOST));
         assert!(
             track
