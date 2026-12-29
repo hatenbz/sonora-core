@@ -204,12 +204,14 @@ pub async fn person(features: &Features, id: String) -> Option<(String, Arc<Cont
 /// Reads in what a start names: the collection if it has one the track is in, otherwise the
 /// track and the tracks that follow it. `features` are the provider's, which pick where a
 /// collection's radio comes from. A handover reads only its current song beyond what is known,
-/// so it plays at once, and says whether songs are missing for `Devices::fill` to read.
+/// so it plays at once, and says whether songs are missing for `Devices::fill` to read. `songs` are those of
+/// the listener's library when the app holds them all, which spares reading them for [`Collection::Saved`].
 pub async fn load(
     client: Arc<dyn MusicApi>,
     features: Features,
     start: Start,
     mut known: HashMap<String, Track>,
+    songs: Option<Arc<Vec<Track>>>,
 ) -> Result<Loaded> {
     let Start {
         state: start,
@@ -226,7 +228,17 @@ pub async fn load(
                 client.playlist_tracks(id).await?,
                 Some(Origin::playlist(ItemId::provider(id.as_str()))),
             ),
-            Some(Collection::Saved) => (client.saved_tracks().await?, Some(Origin::saved())),
+            Some(Collection::Saved) => {
+                let playing = start.track.as_ref().map(|row| row.id.as_str());
+                let holds = |songs: &Arc<Vec<Track>>| {
+                    songs.iter().any(|track| track.provider_id() == playing)
+                };
+                let tracks = match songs.filter(holds) {
+                    Some(songs) => Arc::unwrap_or_clone(songs),
+                    None => client.saved_tracks().await?,
+                };
+                (tracks, Some(Origin::saved()))
+            }
             // a radio that was refused elsewhere plays here: its seed, then what the station brings
             Some(Collection::Radio(id)) => {
                 let mut tracks = match features.get::<dyn Radio>() {
