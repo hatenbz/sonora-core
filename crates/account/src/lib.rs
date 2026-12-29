@@ -17,12 +17,12 @@ use music::cover::is_public;
 use music::{ArtistRef, Isrc, ItemId, Track, TrackId, credentials, picture, tls};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
-use wire::{Artist, AskCode, Enter, Entered, Synced};
+use wire::{AskCode, Enter, Entered, Synced};
 
 pub use browser::Browser;
-pub use live::{News, follow, take};
+pub use live::{News, follow, order, take};
 pub use now::{GAP, Now, Told, pass_on};
-pub use wire::{Elsewhere, MOST_NEXT, Playing, Song};
+pub use wire::{Artist, Device, Elsewhere, MOST_NEXT, Order, Playing, Repeat, Song, Spot};
 
 /// The official server.
 pub const OFFICIAL: &str = "https://dev.sono.rs";

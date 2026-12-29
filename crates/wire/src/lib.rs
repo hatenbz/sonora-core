@@ -15,7 +15,7 @@ pub const SAME_PLAY_MS: i64 = 5 * 60 * 1_000;
 pub const MOST_CHANGES: usize = 1_000;
 
 /// The most songs of the queue that [`Playing`] may tell of.
-pub const MOST_NEXT: usize = 25;
+pub const MOST_NEXT: usize = 50;
 
 /// `POST /api/session`: asks for a code to be mailed. A server without mail writes it to its log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +185,114 @@ pub struct Playing {
     /// When the play began, as the history knows it. A song another device goes on with is still that play.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub began: Option<i64>,
+    /// Whether the song is paused where it is, for other devices of the listener to go on with.
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub repeat: Repeat,
+    /// The volume in percent, on a device that lets others change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<u8>,
+}
+
+/// What follows the song a device plays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Repeat {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+/// A device of the listener that is connected, as the `devices` event of `GET /api/live` lists the others.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Device {
+    pub id: i64,
+    pub name: String,
+    /// What it says it is with `GET /api/live?kind=`, which is `computer` or `phone`.
+    #[serde(default)]
+    pub kind: String,
+}
+
+/// `POST /api/playing/order`: has the connected device `to` do something. It hears the order as an
+/// `order` event of `GET /api/live`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ordered {
+    pub to: i64,
+    pub order: Order,
+}
+
+/// Where songs go in the queue of a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Spot {
+    /// Right after the song.
+    Next,
+    /// After what was queued by hand.
+    End,
+    /// After everything.
+    Last,
+}
+
+/// What one device has another one do. `place` counts the songs after the current one from 0 and
+/// `track` names the song expected there, since the queue may have moved on meanwhile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "lowercase")]
+pub enum Order {
+    Resume,
+    Pause,
+    Next,
+    Previous,
+    Seek {
+        position_ms: u64,
+    },
+    Shuffle {
+        on: bool,
+    },
+    Repeat {
+        repeat: Repeat,
+    },
+    Volume {
+        percent: u8,
+    },
+    /// Plays `songs` from the one at `index` on, or from any one of them when `shuffled`.
+    Start {
+        songs: Vec<Song>,
+        #[serde(default)]
+        index: usize,
+        #[serde(default)]
+        position_ms: u64,
+        #[serde(default)]
+        shuffled: bool,
+        /// [`Playing::began`] of a play that goes on there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        began: Option<i64>,
+    },
+    Queue {
+        songs: Vec<Song>,
+        spot: Spot,
+    },
+    Jump {
+        place: usize,
+        track: String,
+    },
+    Remove {
+        place: usize,
+        track: String,
+    },
+    /// Moves the song at `from` into the gap before the song at `gap`.
+    Move {
+        from: usize,
+        gap: usize,
+        track: String,
+    },
+    Clear,
+    /// Something a newer app asks for.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What another device of the listener plays or paused, as the `playing` event of `GET /api/live` tells
@@ -194,6 +302,9 @@ pub struct Playing {
 /// `taken`, once another device called `POST /api/playing/take` to go on with the music.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Elsewhere {
+    /// Which of the devices it is.
+    #[serde(default)]
+    pub id: i64,
     pub song: Song,
     /// What the listener knows the device by.
     pub device: String,
@@ -206,6 +317,13 @@ pub struct Elsewhere {
     /// [`Playing::began`] of that device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub began: Option<i64>,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub repeat: Repeat,
+    /// The volume in percent, on a device that lets others change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<u8>,
 }
 
 #[cfg(test)]
