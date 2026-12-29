@@ -13,7 +13,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::history::History;
 use crate::library::Libraries;
-use crate::player::far::OtherDevice;
+use crate::player::far::DeviceRow;
 use crate::player::{Command, Playback};
 use crate::{CoreError, Sonora};
 
@@ -627,8 +627,9 @@ impl Sonora {
         self.following.come_to_front(front);
     }
 
-    /// The other devices of the listener that are connected right now.
-    pub fn other_devices(&self) -> Vec<OtherDevice> {
+    /// The places the music can play at, this phone first. Empty while no other Sonora app of the
+    /// listener is connected. [`SonoraAccountWatcher::elsewhere`] tells when it changed.
+    pub fn device_rows(&self) -> Vec<DeviceRow> {
         self.player.stage().devices()
     }
 

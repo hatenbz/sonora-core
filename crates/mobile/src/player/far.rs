@@ -18,6 +18,7 @@ use super::{
     Command, Handle, Listener, Playback, PlayerNotice, Problem, Queue, Queued, QueuedAs, Repeat,
     SessionNotice, Shown, Status, Together, millis,
 };
+use crate::connect::PlaybackDeviceKind;
 use crate::models;
 use crate::session::Accounts;
 
@@ -30,24 +31,42 @@ const ABSENT: Duration = Duration::from_secs(10 * 60);
 const AHEAD: usize = 500;
 const BEHIND: usize = 20;
 
-/// Another device that is connected and can be chosen.
+/// One line of the device list, which is this phone or another Sonora app of the listener.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct OtherDevice {
-    pub id: i64,
-    /// What the listener knows it by.
+pub struct DeviceRow {
+    /// Nothing for this phone, which the app names itself.
+    pub id: Option<i64>,
+    /// What the listener knows it by. Empty for this phone.
     pub name: String,
-    pub computer: bool,
-    /// Whether it is the one the player shows and controls.
-    pub chosen: bool,
-    /// The song it plays or paused, while it is the last of the others that did.
-    pub song: Option<String>,
-    pub playing: bool,
+    pub kind: PlaybackDeviceKind,
+    /// Whether playback is there, playing or paused.
+    pub current: bool,
+    /// Whether playback is on its way there.
+    pub pending: bool,
+    /// Whether playback can move there or already is there.
+    pub reachable: bool,
+    pub note: Option<DeviceNote>,
 }
 
-/// The chosen device, as the player shows it.
+/// What the device list says below the name of a device.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum DeviceNote {
+    /// The music plays there right now.
+    Playing,
+    /// It is not signed in to the service of this name, which the music is from.
+    SignedOut { service: String },
+    /// It is signed in to another account with that service.
+    OtherAccount { service: String },
+    /// What plays here only plays here, such as a station.
+    Fixed,
+}
+
+/// The device that has playback in place of this phone, as the player shows it.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct AwayDevice {
+    pub id: i64,
     pub name: String,
+    pub kind: PlaybackDeviceKind,
     /// In percent, where the device lets others change it.
     pub volume: Option<u8>,
 }
@@ -243,22 +262,39 @@ impl Stage {
         }
     }
 
-    pub fn devices(&self) -> Vec<OtherDevice> {
+    pub fn devices(&self) -> Vec<DeviceRow> {
         let state = self.state();
+        if state.devices.is_empty() {
+            return Vec::new();
+        }
         let chosen = state.chosen.as_ref().map(|chosen| chosen.id);
+        let here = DeviceRow {
+            id: None,
+            name: String::new(),
+            kind: PlaybackDeviceKind::Phone,
+            current: chosen.is_none(),
+            pending: false,
+            reachable: true,
+            note: None,
+        };
         let row = |device: &Device| {
             let found = state.found.as_ref().map(|(found, _)| found);
             let found = found.filter(|found| found.id == device.id);
-            OtherDevice {
-                id: device.id,
+            DeviceRow {
+                id: Some(device.id),
                 name: account::called(&device.name).to_owned(),
-                computer: device.kind == "computer",
-                chosen: chosen == Some(device.id),
-                song: found.map(|found| found.song.name.clone()),
-                playing: found.is_some_and(|found| found.playing),
+                kind: kind(device),
+                current: chosen == Some(device.id),
+                pending: false,
+                reachable: true,
+                note: found
+                    .is_some_and(|found| found.playing)
+                    .then_some(DeviceNote::Playing),
             }
         };
-        state.devices.iter().map(row).collect()
+        std::iter::once(here)
+            .chain(state.devices.iter().map(row))
+            .collect()
     }
 
     /// Whether the app shows another device, and whether that one plays.
@@ -418,6 +454,8 @@ impl Stage {
             autoplay: own.autoplay,
             tap: self.taps.load(Ordering::Relaxed),
             away: Some(AwayDevice {
+                id: chosen.id,
+                kind: kind(chosen),
                 name: account::called(&chosen.name).to_owned(),
                 volume: state.view.as_ref().and_then(|view| view.state.volume),
             }),
@@ -728,6 +766,15 @@ fn foresee(state: &mut State, id: i64, order: &Order, at: u64) {
             there.next.truncate(account::MOST_NEXT);
         }
         _ => {}
+    }
+}
+
+fn kind(device: &Device) -> PlaybackDeviceKind {
+    match device.kind.as_str() {
+        "computer" => PlaybackDeviceKind::Computer,
+        "phone" => PlaybackDeviceKind::Phone,
+        "tablet" => PlaybackDeviceKind::Tablet,
+        _ => PlaybackDeviceKind::Other,
     }
 }
 
