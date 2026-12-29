@@ -67,7 +67,7 @@ struct Profile {
 impl Member {
     /// The address of the listener's page.
     pub fn page(&self) -> String {
-        format!("{}/user/{}", self.server, self.name)
+        self.page_of(&self.name)
     }
 
     /// The address of the listener's picture, when they have one.
