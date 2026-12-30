@@ -18,8 +18,8 @@ use archive::history::Store;
 use music::answer::Bounded as _;
 use music::cover::is_public;
 use music::{
-    ArtistRef, Isrc, ItemId, SongRef, Track, TrackId, UNKNOWN_ARTIST, credentials, link, picture,
-    tls,
+    ArtistRef, Isrc, ItemId, SongRef, Track, TrackId, TrackMeta, UNKNOWN_ARTIST, credentials, link,
+    picture, tls,
 };
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -324,6 +324,11 @@ pub fn track(song: &Song) -> Track {
             .map(Into::into),
         duration: music::length(Duration::from_millis(song.duration_ms)),
         explicit: song.explicit,
+        meta: TrackMeta {
+            isrc: song.isrc.as_deref().and_then(Isrc::read).map(String::from),
+            ..TrackMeta::default()
+        }
+        .into(),
         ..Track::default()
     }
 }
@@ -558,6 +563,22 @@ mod tests {
             assert!(track.id.is_some() && track.playable);
         }
         assert_eq!(told("7", "").duration, music::LONGEST_TRACK);
+    }
+
+    #[test]
+    fn a_song_keeps_its_recording_on_the_way_to_another_device() {
+        let mut played = Track::default();
+        played
+            .meta
+            .edit(|meta| meta.isrc = Some("GBAAP0300011".to_owned()));
+        let told = track(&song("spotify", &played));
+        assert_eq!(told.meta.isrc.as_deref(), Some("GBAAP0300011"));
+
+        let unreadable = Song {
+            isrc: Some("no code".to_owned()),
+            ..Song::default()
+        };
+        assert_eq!(track(&unreadable).meta.isrc, None);
     }
 
     /// Answers every request on a port of its own with `answer` and counts them.
