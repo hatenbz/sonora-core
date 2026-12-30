@@ -27,12 +27,12 @@ use wire::{AskCode, Enter, Entered, Synced};
 
 pub use archive::history::Favorite;
 pub use browser::Browser;
-pub use friends::{befriend, dismiss, friends, invite, named, unfriend};
+pub use friends::{Glance, befriend, dismiss, friends, glance, invite, named, unfriend};
 pub use live::{News, follow, introduce, order, pass_orders, take};
 pub use now::{GAP, Now, Told, pass_on};
 pub use wire::{
-    Artist, Asked, Device, Elsewhere, Friend, Friends, Heard, Invited, MOST_NEXT, Order, Person,
-    Playing, Repeat, Song, Spot,
+    Amount, Artist, Asked, Bar, Device, Elsewhere, Friend, Friends, Heard, Invited, MOST_NEXT,
+    Order, Past, Person, Playing, Ranked, Repeat, Song, Spot, Stats,
 };
 
 /// The official server.

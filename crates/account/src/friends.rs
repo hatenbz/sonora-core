@@ -4,7 +4,8 @@
 use anyhow::{Context as _, Result};
 use music::answer::Bounded as _;
 use reqwest::{Method, Url};
-use wire::{Asked, Befriended, Friends, Invitation};
+use serde::de::DeserializeOwned;
+use wire::{Asked, Befriended, Friends, Invitation, Past, Profile, Ranked, Stats};
 
 use crate::{Member, signed};
 
@@ -14,10 +15,72 @@ impl Member {
         format!("{}{face}", crate::faces(&self.server))
     }
 
+    /// The address of the wide picture `banner` names in a profile.
+    pub fn banner(&self, banner: &str) -> String {
+        format!("{}/api/banners/{banner}", self.server)
+    }
+
     /// The address of the page of the listener called `name`, which only shows for a public profile.
     pub fn page_of(&self, name: &str) -> String {
         format!("{}/{name}", self.server)
     }
+}
+
+/// What the page of a listener shows at a glance.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Glance {
+    pub profile: Profile,
+    /// What they played in the last seven days, with a bar a day.
+    pub week: Stats,
+    /// The artists they played most in the last month.
+    pub artists: Vec<Ranked>,
+    /// The latest songs they played, the newest first.
+    pub recent: Vec<Past>,
+}
+
+/// Reads what the page of the listener called `name` shows at a glance. It fails for a private
+/// profile. The rest of the page is left empty when only that cannot be read.
+pub async fn glance(member: &Member, name: &str) -> Result<Glance> {
+    let page = listener(name, None);
+    let plays = listener(name, Some("plays"));
+    let zone = jiff::tz::TimeZone::system();
+    let sums = |range| {
+        let zone = zone.iana_name().unwrap_or("UTC");
+        [("by", name), ("range", range), ("zone", zone)]
+    };
+    let (week, month) = (sums("week"), sums("month"));
+    let counted = [("counted", "true")];
+    let (profile, week, artists, recent) = tokio::join!(
+        read(member, &page, &[]),
+        read(member, "/api/stats", &week),
+        read(member, "/api/charts/artists", &month),
+        read(member, &plays, &counted),
+    );
+    Ok(Glance {
+        profile: profile?,
+        week: or_nothing(week),
+        artists: or_nothing(artists),
+        recent: or_nothing(recent),
+    })
+}
+
+fn or_nothing<T: Default>(read: Result<T>) -> T {
+    read.unwrap_or_else(|error| {
+        log::debug!("account: a part of a profile is missing: {error:#}");
+        T::default()
+    })
+}
+
+async fn read<T: DeserializeOwned>(
+    member: &Member,
+    path: &str,
+    query: &[(&str, &str)],
+) -> Result<T> {
+    signed(member, Method::GET, path, |request| request.query(query))
+        .await?
+        .json_within()
+        .await
+        .with_context(|| format!("cannot read {path}"))
 }
 
 /// The listener's friends and what waits for an answer.
@@ -86,11 +149,20 @@ pub fn named(typed: &str) -> &str {
     name.trim_start_matches('@')
 }
 
-/// The path of what concerns the listener called `name`, which is whatever was typed.
+/// The path of what concerns the friend called `name`, which is whatever was typed.
 fn path(name: &str, rest: Option<&str>) -> String {
-    let mut url = Url::parse("http://account/api/friends").expect("the address is a constant");
+    below("friends", name, rest)
+}
+
+/// The path of what the page of the listener called `name` shows.
+fn listener(name: &str, rest: Option<&str>) -> String {
+    below("listeners", name, rest)
+}
+
+fn below(root: &str, name: &str, rest: Option<&str>) -> String {
+    let mut url = Url::parse("http://account/api").expect("the address is a constant");
     if let Ok(mut parts) = url.path_segments_mut() {
-        parts.push(name).extend(rest);
+        parts.push(root).push(name).extend(rest);
     }
     url.path().to_owned()
 }
@@ -123,5 +195,22 @@ mod tests {
             path("a/b?c", Some("invite")),
             "/api/friends/a%2Fb%3Fc/invite"
         );
+        assert_eq!(listener("a/b", Some("plays")), "/api/listeners/a%2Fb/plays");
+    }
+
+    #[test]
+    fn what_a_profile_lacks_is_empty() {
+        let profile = r#"{"name": "ada", "open": true, "banner": "b1", "banner_y": 40, "plays": 7,
+            "now": null, "later": 1}"#;
+        let profile: Profile = serde_json::from_str(profile).unwrap();
+        assert_eq!(
+            (profile.person.name.as_str(), profile.banner_y),
+            ("ada", 40)
+        );
+        assert!(profile.about.is_empty() && profile.plays == 7);
+        let week = r#"{"total": {"plays": 3, "ms": 9, "songs": 2, "first": null},
+            "bars": [{"from": 1, "plays": 3, "ms": 9}], "hours": []}"#;
+        let week: Stats = serde_json::from_str(week).unwrap();
+        assert_eq!((week.total.plays, week.bars[0].amount.ms), (3, 9));
     }
 }
