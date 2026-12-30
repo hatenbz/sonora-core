@@ -1041,12 +1041,20 @@ fn stream(accounts: &Accounts, slug: &str) -> Option<StreamChoice> {
 }
 
 /// What a lyrics source is called on screen, where that is not its own name.
-fn source_title(name: &str) -> &str {
+pub(crate) fn source_title(name: &str) -> &str {
     match name {
         "Apple Music" => "lrc.red",
         "LrcLib" => "LRCLIB",
         _ => name,
     }
+}
+
+/// The own name of the lyrics source that is called `title` on screen.
+pub(crate) fn source_name(title: &str) -> &str {
+    let mut names = LYRICS_SOURCES.into_iter();
+    names
+        .find(|name| source_title(name) == title)
+        .unwrap_or(title)
 }
 
 /// The settings as the account on show has them. The conditions are those of the desktop app's

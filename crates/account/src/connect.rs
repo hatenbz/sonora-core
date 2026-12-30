@@ -194,16 +194,29 @@ fn key(id: i64) -> String {
 struct Details {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     login: Option<Login>,
+    /// The name of the source of the lyrics on show. An older app does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lyrics: Option<String>,
     state: Arc<Snapshot>,
 }
 
-/// What the player holds, for [`wire::Playing::details`]. `login` is the account the music is from.
-pub fn details(login: Option<Login>, state: &Arc<Snapshot>) -> Option<Value> {
+/// What the player holds, for [`wire::Playing::details`]. `login` is the account the music is from, and `lyrics` the
+/// source of the lyrics on show, which the other devices then show as well.
+pub fn details(
+    login: Option<Login>,
+    lyrics: Option<String>,
+    state: &Arc<Snapshot>,
+) -> Option<Value> {
     let mut state = state.clone();
     if state.upcoming.len() > MOST_NEXT {
         Arc::make_mut(&mut state).upcoming.truncate(MOST_NEXT);
     }
-    serde_json::to_value(Details { login, state }).ok()
+    serde_json::to_value(Details {
+        login,
+        lyrics,
+        state,
+    })
+    .ok()
 }
 
 /// What another device of the listener plays or paused.
@@ -217,6 +230,8 @@ pub struct There {
     pub provider: String,
     /// The account the music is from. `None` for a file, a station or an older app.
     pub login: Option<Login>,
+    /// The name of the source its lyrics are from, once it shows some.
+    pub lyrics: Option<String>,
     pub state: Arc<Snapshot>,
     /// [`wire::Elsewhere::began`].
     pub began: Option<i64>,
@@ -234,9 +249,9 @@ impl There {
         let id = &found.song.track;
         // the details are about the song only when they name it too
         let told = told.filter(|told| told.state.track.as_ref().is_some_and(|row| row.id == *id));
-        let (login, mut state) = match told {
-            Some(Details { login, state }) => (login, Arc::unwrap_or_clone(state)),
-            None => (None, plain(found)),
+        let (login, lyrics, mut state) = match told {
+            Some(told) => (told.login, told.lyrics, Arc::unwrap_or_clone(told.state)),
+            None => (None, None, plain(found)),
         };
         let volume = found.volume.map_or(1., |percent| f32::from(percent) / 100.);
         state.playing = found.playing;
@@ -264,6 +279,7 @@ impl There {
             device,
             provider: found.song.provider.clone(),
             login,
+            lyrics,
             state: Arc::new(state),
             began: found.began,
             title: found.song.name.clone(),
@@ -324,6 +340,7 @@ pub fn hand_over(
             preserve_queue: start.preserve_queue,
             details: Details {
                 login,
+                lyrics: None,
                 state: state.clone(),
             },
         })
@@ -344,7 +361,9 @@ impl Handover {
     pub fn read(state: &Value, position: Duration) -> Option<Self> {
         let Handed {
             preserve_queue,
-            details: Details { login, mut state },
+            details: Details {
+                login, mut state, ..
+            },
         } = Handed::deserialize(state).ok()?;
         let now = Arc::make_mut(&mut state);
         now.position = position;
@@ -531,7 +550,7 @@ mod tests {
             next: vec![song("b")],
             shuffle: true,
             volume: Some(40),
-            details: details(Some(login.clone()), &playing()),
+            details: details(Some(login.clone()), Some("LrcLib".into()), &playing()),
             ..Elsewhere::default()
         };
         let there = There::new(&found);

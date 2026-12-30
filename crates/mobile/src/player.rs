@@ -35,6 +35,7 @@ use crate::{apple, systemplayer};
 pub(crate) mod ai;
 pub(crate) mod far;
 mod foresight;
+pub(crate) mod handed;
 pub(crate) mod listening;
 pub(crate) mod radio;
 pub(crate) mod sections;
@@ -324,14 +325,16 @@ pub(crate) enum Command {
         index: usize,
         origin: Option<Origin>,
     },
-    /// Goes on with what another device plays, its song first, from where it is there.
-    Continue {
-        slug: String,
-        tracks: Vec<music::Track>,
-        at: Duration,
-        /// When the play began there, as the history knows it.
-        began: Option<i64>,
-    },
+    /// Goes on with the player of another device, from where it is there.
+    Receive(Box<handed::Handed>),
+    /// The song a queue was handed over with was read, or nothing when it could not be.
+    Found(u64, Option<Box<handed::Handed>>),
+    /// What a queue that was handed over lacked was read.
+    Filled(u64, Box<handed::Filled>),
+    /// Songs of the queue as their provider has them, by its ids.
+    Dressed(HashMap<String, music::Track>),
+    /// What another device of the listener asks of the player here.
+    Asked(account::Order),
     /// Fetches a song another device plays, so it starts at once when the listener goes on with it.
     Warm {
         slug: String,
@@ -437,10 +440,12 @@ impl Command {
         if let Self::Tapped(_, tapped) = self {
             return tapped.plays();
         }
+        if let Self::Receive(handed) = self {
+            return handed.takes && handed.state.playing;
+        }
         matches!(
             self,
             Self::Play { .. }
-                | Self::Continue { .. }
                 | Self::PlayAny { .. }
                 | Self::Radio(_)
                 | Self::Toggle
@@ -465,10 +470,10 @@ impl Command {
     fn overtakes(&self) -> bool {
         match self {
             Self::Tapped(_, tapped) => tapped.overtakes(),
+            Self::Receive(handed) => handed.takes,
             _ => matches!(
                 self,
                 Self::Play { .. }
-                    | Self::Continue { .. }
                     | Self::PlayAny { .. }
                     | Self::Radio(_)
                     | Self::Forget(_)
@@ -503,10 +508,12 @@ struct Shown {
     opening: Duration,
     /// What was said ahead of the player.
     foreseen: Option<foresight::Foreseen>,
-    /// When the play under way began, as the history knows it.
-    began: Option<i64>,
     /// How loud the phone plays, in percent, once the app said so.
     volume: Option<u8>,
+    /// The source of the lyrics on show, with the song they are of as its account and id.
+    lyrics: Option<(String, String, String)>,
+    /// What can move to another device, which is nothing for music that only plays here.
+    line: Option<handed::Line>,
 }
 
 /// The way in to the player task.
@@ -524,11 +531,20 @@ pub(crate) struct Handle {
 }
 
 impl Handle {
-    /// Sends what the listener or the app wants, to the chosen device when it is about its player.
+    /// Sends what the listener or the app wants, to the device on the stage when it is about its player.
     pub fn send(&self, command: Command) {
-        if !self.stage.takes(&command) {
+        if !self.passes_on(&command) {
             self.send_own(command);
         }
+    }
+
+    /// Has another device carry `command` out, when one is on the stage and it is about the player there.
+    fn passes_on(&self, command: &Command) -> bool {
+        let passed = self.stage.takes(command);
+        if passed && command.overtakes() {
+            self.claim();
+        }
+        passed
     }
 
     /// Sends `command` to the player of this phone.
@@ -537,6 +553,14 @@ impl Handle {
             self.claim();
         }
         self.commands.send(command).ok();
+    }
+
+    /// Takes in what one of the phone's own players reports about itself, such as Apple's. It is never about
+    /// another device, and one that was made to play there has playback from then on.
+    pub fn said(&self, report: Option<Command>) {
+        if let Some(command) = report {
+            self.send_own(command);
+        }
     }
 
     /// Announces that something is about to play and answers its number.
@@ -550,13 +574,11 @@ impl Handle {
     }
 
     pub fn playback(&self) -> Playback {
-        let away = self.stage.playback();
-        away.unwrap_or_else(|| self.shown().playback.clone())
+        self.stage.now().0
     }
 
     pub fn queue(&self) -> Queue {
-        let away = self.stage.queue();
-        away.unwrap_or_else(|| self.shown().queue.clone())
+        self.stage.now().1
     }
 
     /// The current engine's analyzer, together with the generation that owns its samples.
@@ -582,7 +604,7 @@ pub(crate) trait Stock: Send + Sync {
 }
 
 /// Starts the player task on `runtime` and answers the way in to it. What it tells goes to the listener
-/// and what other devices should do to the second of the pair. `Handle::playback` tells the
+/// and what the listener's other devices are to know to the outbox. `Handle::playback` tells the
 /// settings of the last launch from the first moment.
 pub(crate) fn start(
     runtime: &tokio::runtime::Handle,
@@ -591,18 +613,20 @@ pub(crate) fn start(
     history: Arc<History>,
     keeper: Keeper,
     reports: Reports,
-    (listener, orders): (Arc<dyn Listener>, UnboundedSender<(i64, account::Order)>),
+    (listener, outbox): (Arc<dyn Listener>, Arc<far::Outbox>),
 ) -> Handle {
     let (commands, incoming) = unbounded_channel();
     let shown = Arc::new(Mutex::new(Shown::default()));
     let taps = Arc::<AtomicU64>::default();
-    let stage = Arc::new(far::Stage::new(
-        listener,
+    let stage = far::Stage::new(
+        runtime.clone(),
+        (listener, outbox),
         shown.clone(),
+        commands.clone(),
         taps.clone(),
         accounts.clone(),
-        orders,
-    ));
+    );
+    let teller = stage.clone();
     let deck = Deck::new(
         accounts.clone(),
         stock.clone(),
@@ -611,6 +635,7 @@ pub(crate) fn start(
         reports,
         Outward {
             listener: stage.clone(),
+            teller: Arc::new(move |now| teller.plays(now)),
             shown: shown.clone(),
             commands: commands.clone(),
         },
@@ -625,6 +650,8 @@ pub(crate) fn start(
         ..Playback::default()
     };
     runtime.spawn(deck.run(incoming));
+    let follower = stage.clone();
+    runtime.spawn(async move { follower.follow_accounts().await });
     Handle {
         commands,
         shown,
@@ -634,24 +661,6 @@ pub(crate) fn start(
         stock,
         stage,
     }
-}
-
-/// The songs after the current one, as the Sonora account is told of them.
-fn ahead(
-    order: &Order<Origin>,
-    guests: &HashMap<String, String>,
-    slug: Option<&str>,
-) -> Vec<account::Song> {
-    order
-        .upcoming_uids()
-        .zip(order.upcoming())
-        .filter(|(_, track)| track.playable)
-        .take(account::MOST_NEXT)
-        .map(|(uid, track)| {
-            let owner = guests.get(uid).map(String::as_str).or(slug);
-            account::song(owner.unwrap_or_default(), track)
-        })
-        .collect()
 }
 
 /// A play as the history knows it.
@@ -756,11 +765,14 @@ struct Deck {
     noted: Option<(String, TrackId)>,
     /// The play the history was told of last, until it is over.
     made: Option<Made>,
-    /// The queue, its modes and the volume as the Sonora account was told of them last.
-    told_line: (u64, bool, Repeat, Option<u8>),
+    /// What the Sonora account was told last, until it was told that nothing plays.
+    word: Option<handed::Word>,
+    /// Counts what is read for a queue from another device, so an answer that was overtaken is dropped.
+    reading: u64,
     /// The song that goes on here from another device and when its play began there.
     goes_on: Option<(TrackId, i64)>,
     listener: Arc<dyn Listener>,
+    teller: Teller,
     shown: Arc<Mutex<Shown>>,
     commands: UnboundedSender<Command>,
     order: Order<Origin>,
@@ -861,9 +873,14 @@ impl Written {
     }
 }
 
-/// Where the deck tells what it did: the app, what the app reads without asking, and its own task.
+/// Tells the listener's Sonora account what plays or waits here, or that nothing does.
+type Teller = Arc<dyn Fn(account::Now) + Send + Sync>;
+
+/// Where the deck tells what it did: the app, the Sonora account, what the app reads without asking, and its
+/// own task.
 struct Outward {
     listener: Arc<dyn Listener>,
+    teller: Teller,
     shown: Arc<Mutex<Shown>>,
     commands: UnboundedSender<Command>,
 }
@@ -879,6 +896,7 @@ impl Deck {
     ) -> Self {
         let Outward {
             listener,
+            teller,
             shown,
             commands,
         } = reach;
@@ -898,9 +916,11 @@ impl Deck {
             written: None,
             noted: None,
             made: None,
-            told_line: Default::default(),
+            word: None,
+            reading: 0,
             goes_on: None,
             listener,
+            teller,
             shown,
             commands,
             order,
@@ -991,17 +1011,19 @@ impl Deck {
             reports,
             Outward {
                 listener: self.listener,
+                teller: self.teller,
                 shown: self.shown,
                 commands: self.commands,
             },
         );
-        fresh.order = Order::new(self.order.shuffle());
+        fresh.order = Order::new(self.order.shuffle_mode());
         fresh.order.set_repeat(self.order.repeat());
         fresh.order.set_autoplay(self.order.autoplay());
         (fresh.sleep, fresh.noted, fresh.signals) = (self.sleep, self.noted, self.signals);
-        fresh.denied = self.denied;
+        (fresh.denied, fresh.word) = (self.denied, self.word);
         // What is still on its way to the old deck carries these numbers and finds nobody.
         (fresh.generation, fresh.removals, fresh.tap) = (self.generation, self.removals, self.tap);
+        fresh.reading = self.reading + 1;
         fresh.ticket = self.ticket + 1;
         fresh.told_revision = u64::MAX;
         // The session plays on without this phone until the listener presses play.
@@ -1023,6 +1045,10 @@ impl Deck {
     fn take(&mut self, command: Command) {
         // First, so a play pressed long after a timer ran out is not stopped by it.
         self.fall_asleep();
+        let command = match command {
+            Command::Asked(order) => self.asked(order).unwrap_or(Command::Quiet),
+            command => command,
+        };
         let resumes = command.resumes();
         let back = self.listening.is_aside() && command.plays();
         self.handle(command);
@@ -1042,30 +1068,8 @@ impl Deck {
         };
         let jumped = playing.is_some() && std::mem::take(&mut self.jumped);
         let (now, listened) = (self.now(), self.streams.listened());
-        let volume = self
-            .shown
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .volume;
-        let line = (
-            self.order.revision(),
-            self.order.shuffle(),
-            self.repeat(),
-            volume,
-        );
-        let relined = self.told_line != line;
-        self.told_line = line;
-        self.reports
-            .follow(playing, (jumped, relined), now, listened, || {
-                account::Playing {
-                    next: ahead(&self.order, &self.guests, self.slug.as_deref()),
-                    began: self.made.as_ref().map(|made| made.at),
-                    shuffle: line.1,
-                    repeat: far::repeat_there(line.2),
-                    volume,
-                    ..Default::default()
-                }
-            });
+        self.reports.follow(playing, jumped, now, listened);
+        self.tell_account();
         self.count_play();
         self.pass_sections();
         self.wind_down();
@@ -1086,25 +1090,14 @@ impl Deck {
                 index,
                 origin,
             } => self.play(slug, tracks, index, origin),
-            Command::Continue {
-                slug,
-                tracks,
-                at,
-                began,
-            } => {
-                let same = self.playing_slug().as_ref() == Some(&slug)
-                    && tracks
-                        .first()
-                        .is_some_and(|track| track.id == self.current_id());
-                if same {
-                    // The song came from this queue, which is worth more than what was told of it.
-                    self.seek(at);
-                    self.resume();
-                } else if let Some(track) = self.queue_up(slug, tracks, 0, None) {
-                    self.load_at(&track, at, Start::Chosen);
-                    self.goes_on = track.id.zip(began);
-                }
+            Command::Receive(handed) => self.receive(*handed),
+            Command::Found(number, handed) => self.found(number, handed),
+            Command::Filled(number, filled) => self.filled(number, *filled),
+            Command::Dressed(songs) => {
+                self.order.refresh(|id| songs.get(id.provider()?));
             }
+            // it was put in the player's own terms already
+            Command::Asked(_) => {}
             Command::Warm { slug, id } => self.warm(&slug, &id),
             Command::PlayAny {
                 slug,
@@ -1144,16 +1137,9 @@ impl Deck {
             Command::Seek(position) => self.seek(position),
             Command::Shuffle(on) => {
                 self.order.set_shuffle(on);
-                self.relined();
+                self.edited();
             }
-            Command::Repeat(repeat) => {
-                self.order.set_repeat(connected(repeat));
-                self.tell();
-                if let Some(engine) = &self.engine {
-                    engine.player.repeat(connected(repeat));
-                }
-                self.relined();
-            }
+            Command::Repeat(repeat) => self.set_repeat(connected(repeat)),
             Command::Jump(uid) => {
                 if let Some(at) = self.order.position(&uid)
                     && let Some(track) = self.order.select(at)
@@ -1165,17 +1151,17 @@ impl Deck {
                 if let Some(at) = self.order.position(&uid)
                     && let Some(song) = self.order.remove(at)
                 {
-                    self.relined();
+                    self.edited();
                     self.removed(song);
                 }
             }
             Command::Move(from, gap) => {
                 self.order.move_upcoming_to_gap(from, gap);
-                self.relined();
+                self.edited();
             }
             Command::ClearUpcoming => {
                 let songs = self.order.clear_upcoming();
-                self.relined();
+                self.edited();
                 if !songs.is_empty() {
                     self.removals += 1;
                     self.taken = Some(Taken {
@@ -1191,7 +1177,7 @@ impl Deck {
             Command::PutBack(number) => {
                 if let Some(taken) = self.taken.take_if(|taken| taken.number == number) {
                     self.order.put_back(taken.songs);
-                    self.relined();
+                    self.edited();
                 }
             }
             Command::Settled(number) => {
@@ -1276,6 +1262,15 @@ impl Deck {
                 }
             }
         }
+    }
+
+    fn set_repeat(&mut self, repeat: music::connect::Repeat) {
+        self.order.set_repeat(repeat);
+        self.tell();
+        if let Some(engine) = &self.engine {
+            engine.player.repeat(repeat);
+        }
+        self.relined();
     }
 
     /// Tells the listener that a song left the queue. Several in a row share one notice.
@@ -1494,6 +1489,7 @@ impl Deck {
 
     /// Stops the music and drops the engine and the whole queue, the songs that played included.
     fn clear(&mut self) {
+        self.reading += 1;
         self.stream_ends(Cause::Listener);
         self.shut();
         self.sleep = None;
@@ -1561,7 +1557,7 @@ impl Deck {
             return self.play(slug, tracks, first, origin);
         }
         self.add(slug, |order| order.insert(tracks, origin, placement));
-        self.relined();
+        self.edited();
     }
 
     /// Which of `tracks` a collection opens with: the first one that plays, or any of those when
@@ -1607,6 +1603,7 @@ impl Deck {
         self.slug = Some(slug);
         self.revivable = None;
         self.taken = None;
+        self.reading += 1;
         self.guests.clear();
         self.order.start(tracks, index, origin)
     }
@@ -1709,11 +1706,7 @@ impl Deck {
     }
 
     fn repeat(&self) -> Repeat {
-        match self.order.repeat() {
-            music::connect::Repeat::Off => Repeat::Off,
-            music::connect::Repeat::All => Repeat::All,
-            music::connect::Repeat::One => Repeat::One,
-        }
+        repeated(self.order.repeat())
     }
 
     /// Stops and drops the engine.
@@ -2041,6 +2034,12 @@ impl Deck {
         Some((self.owner(uid), next.id.clone()?))
     }
 
+    /// Takes in that the listener changed the queue. What is still being read for it would undo that.
+    fn edited(&mut self) {
+        self.reading += 1;
+        self.relined();
+    }
+
     /// Takes back what was lined up behind the current track after the queue changed under it.
     fn relined(&mut self) {
         if self.lined.take().is_some()
@@ -2155,7 +2154,8 @@ impl Deck {
                 self.order.shuffle(),
             );
             if let (Ok(signed), Some(track)) = (self.accounts.signed(&slug), self.order.current()) {
-                self.reports.begin(&slug, &signed, track);
+                let began = self.made.as_ref().map(|made| made.at);
+                self.reports.begin(&slug, &signed, track, began);
             }
         }
     }
@@ -2862,7 +2862,6 @@ impl Deck {
                 .map(|engine| (engine.generation, engine.player.spectrum()));
         }
         shown.opening = self.opening();
-        shown.began = self.made.as_ref().map(|made| made.at);
         shown.since = Some(Instant::now());
         let playback = (shown.playback != playback).then(|| {
             // A position that only moved is reported by `progress`.
@@ -2906,6 +2905,14 @@ fn connected(repeat: Repeat) -> music::connect::Repeat {
         Repeat::Off => music::connect::Repeat::Off,
         Repeat::All => music::connect::Repeat::All,
         Repeat::One => music::connect::Repeat::One,
+    }
+}
+
+fn repeated(repeat: music::connect::Repeat) -> Repeat {
+    match repeat {
+        music::connect::Repeat::Off => Repeat::Off,
+        music::connect::Repeat::All => Repeat::All,
+        music::connect::Repeat::One => Repeat::One,
     }
 }
 

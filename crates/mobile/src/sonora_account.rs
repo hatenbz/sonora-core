@@ -2,19 +2,21 @@
 //! phone in with a mailed code, keeps the history here and the one the account holds the same and
 //! tells the account what plays. How the server is spoken to is the desktop's own crate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use account::{Elsewhere, GAP, Member, News, Now, Order, Refusal, Told};
+use account::{GAP, Member, News, Now, Order, Refusal};
 use anyhow::{Context as _, Result};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{Notify, watch};
+use tokio::time::{sleep, timeout};
 
 use crate::history::History;
 use crate::library::Libraries;
-use crate::player::far::OtherDevice;
+use crate::player::far::{DeviceRow, Errand, Outbox, PATIENCE, Sent};
 use crate::player::{Command, Playback};
+use crate::settings::source_name;
 use crate::{CoreError, Sonora};
 
 /// How long a change waits for the ones that follow it, so a run of them goes out at once.
@@ -25,6 +27,22 @@ const AGAIN: Duration = Duration::from_secs(60);
 const LOVES_SETTLE: Duration = Duration::from_secs(10);
 /// How long favorites that could not be sent wait for another try, unless something changes before.
 const LOVES_AGAIN: Duration = Duration::from_secs(10 * 60);
+/// How long a word for the other devices waits for another try. The network may just be changing.
+const SOON: Duration = Duration::from_secs(3);
+/// How long one such try waits for its answer.
+const TRY: Duration = Duration::from_secs(5);
+/// How often the other devices are told of this one over one connection before that waits for the next.
+const TRIES: u8 = 5;
+/// How long an order waits for a device that the account does not know at the moment. All of them have to
+/// connect again once the server was restarted.
+const RETURN: Duration = Duration::from_secs(10);
+/// How often the clock of the device on the stage goes on.
+const BEAT: Duration = Duration::from_secs(1);
+/// How long the phone stays connected once it is silent and nobody looks at it, so another device can have it
+/// play on.
+const LINGER: Duration = Duration::from_secs(10 * 60);
+/// How often it looks whether that is over. A timer stands still while the phone sleeps.
+const LOOK: Duration = Duration::from_secs(20);
 
 /// The Sonora account the phone is signed in to.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -70,7 +88,7 @@ pub trait SonoraAccountWatcher: Send + Sync {
     fn history_changed(&self);
     /// The phone was signed out from elsewhere.
     fn dismissed(&self);
-    /// Another device came, went, or started or stopped its song.
+    /// Something in the list of [`Sonora::device_rows`] changed.
     fn elsewhere(&self);
     /// Another device has the phone play at `percent` of its volume.
     fn volume(&self, percent: u8);
@@ -78,10 +96,8 @@ pub trait SonoraAccountWatcher: Send + Sync {
 
 /// What the account may ask of the player.
 pub(crate) struct Hands {
-    /// Stops the music, since another device goes on with it.
-    pub pause: Box<dyn Fn() + Send + Sync>,
-    /// Fetches a song another device plays, in case the listener goes on with it here.
-    pub warm: Box<dyn Fn(&account::Song) + Send + Sync>,
+    /// Whether the network is paid for by the byte.
+    pub metered: Box<dyn Fn() -> bool + Send + Sync>,
     /// Shows the other devices and takes their orders.
     pub player: crate::player::Handle,
 }
@@ -89,6 +105,12 @@ pub(crate) struct Hands {
 struct State {
     member: Option<Arc<Member>>,
     sync: HistorySync,
+    /// When the app last left the front. The phone may have slept since.
+    left: Option<SystemTime>,
+    /// Whether the phone was in use when that was last looked at.
+    used: bool,
+    /// When it was used last.
+    rested: Option<SystemTime>,
 }
 
 /// Keeps the history of the phone and the account in step for as long as somebody is signed in.
@@ -102,14 +124,16 @@ pub(crate) struct Following {
     unliked: Notify,
     /// Has a connection that broke opened again at once.
     hurry: Notify,
-    /// What the account should show as playing and since when. Only the newest news matters.
-    news: watch::Sender<Told>,
+    /// What the player has to say to the other devices.
+    outbox: Arc<Outbox>,
     /// Whether the app is in front, which is when the listener wants to see what other devices do.
     front: watch::Sender<bool>,
+    /// When another device was last asked for something, until its answer is not waited for any more.
+    asked: watch::Sender<Option<Instant>>,
+    /// Counts the connections that were opened.
+    opened: watch::Sender<u64>,
     /// Counts the sign-ins and sign-outs.
     members: watch::Sender<u64>,
-    /// What another device plays and when it was told.
-    elsewhere: Mutex<Option<(Elsewhere, Instant)>>,
     /// What moves the player.
     hands: OnceLock<Hands>,
     watcher: Mutex<Option<Arc<dyn SonoraAccountWatcher>>>,
@@ -117,11 +141,11 @@ pub(crate) struct Following {
 
 impl Following {
     /// Takes up the sign-in of the last launch. It reads a small file.
-    pub fn open(history: Arc<History>) -> Self {
-        Self::of(history, account::restore())
+    pub fn open(history: Arc<History>, outbox: Arc<Outbox>) -> Self {
+        Self::of(history, account::restore(), outbox)
     }
 
-    fn of(history: Arc<History>, member: Option<Member>) -> Self {
+    fn of(history: Arc<History>, member: Option<Member>, outbox: Arc<Outbox>) -> Self {
         let signed_in = member.is_some();
         // A backup brings the log to another phone and leaves every sign-in behind.
         history.write("match the account", move |store| {
@@ -136,6 +160,9 @@ impl Following {
             state: Mutex::new(State {
                 member: member.map(Arc::new),
                 sync: HistorySync::Syncing,
+                left: None,
+                used: false,
+                rested: None,
             }),
             due: Notify::new(),
             unliked: {
@@ -144,10 +171,11 @@ impl Following {
                 unliked
             },
             hurry: Notify::new(),
-            news: watch::Sender::new((Now::Over, Instant::now())),
+            outbox,
             front: watch::Sender::new(false),
+            asked: watch::Sender::new(None),
+            opened: watch::Sender::default(),
             members: watch::Sender::default(),
-            elsewhere: Mutex::default(),
             hands: OnceLock::new(),
             watcher: Mutex::default(),
         };
@@ -193,20 +221,28 @@ impl Following {
         self.due.notify_one();
     }
 
-    /// Takes in that the phone has a network again.
+    /// Takes in that the phone has a network again or another one.
     pub fn reconnected(&self) {
+        account::reconnect();
         self.hurry.notify_one();
         self.sync_now();
     }
 
     /// Takes in whether the app is in front.
     pub fn come_to_front(&self, front: bool) {
-        let before = self.front.send_replace(front);
-        if let (true, false, Some(hands)) = (before, front, self.hands.get()) {
-            hands.player.stage().left();
-        }
+        let before = *self.front.borrow();
         if front && !before {
-            self.reconnected();
+            // The system may have cut the connection of an app that was away. This goes first, so it
+            // does not reach the connection that being in front opens.
+            let left = self.state().left.take();
+            match left.is_some_and(|left| left.elapsed().is_ok_and(|away| away < GAP)) {
+                true => self.sync_now(),
+                false => self.reconnected(),
+            }
+        }
+        self.front.send_replace(front);
+        if before && !front {
+            self.state().left = Some(SystemTime::now());
         }
     }
 
@@ -215,45 +251,74 @@ impl Following {
         self.hands.set(hands).ok();
     }
 
-    /// Keeps a connection to the account open while the app is in front or plays, over which it tells
-    /// what other devices do. Nobody would see it otherwise, and it would cost battery.
+    /// Whether to be there for what other devices do. That is so while the app is in front or plays, while one
+    /// of them was just asked for something from the lock screen, and for [`LINGER`] after that.
+    fn wants_word(&self) -> bool {
+        let plays = matches!(self.outbox.now.borrow().0, Now::Playing(_));
+        let used = plays || *self.front.borrow() || self.asked.borrow().is_some();
+        let mut state = self.state();
+        if std::mem::replace(&mut state.used, used) && !used {
+            state.rested = Some(SystemTime::now());
+        }
+        let rested = state.rested.map(|since| since.elapsed());
+        // a clock that was set back says nothing
+        used || rested.is_some_and(|rested| rested.is_ok_and(|rested| rested < LINGER))
+    }
+
+    /// Keeps a connection to the account open for as long as that is wanted, over which it tells what other
+    /// devices do and asks this one. It would only cost battery after that.
     pub async fn listen(&self) {
-        let mut news = self.news.subscribe();
+        let mut now = self.outbox.now.subscribe();
         let mut front = self.front.subscribe();
+        let mut asked = self.asked.subscribe();
         let mut members = self.members.subscribe();
+        let mut followed = false;
         loop {
-            let wanted =
-                *front.borrow_and_update() || matches!(news.borrow_and_update().0, Now::Playing(_));
             members.borrow_and_update();
-            let member = self.member().filter(|_| wanted);
+            let wanted = self.wants_word();
+            let member = self.member();
+            if let Some(stage) = self.stage() {
+                match (&member, wanted) {
+                    // what was on its way here as the phone was signed out
+                    (None, _) => stage.forget(),
+                    // in this order, since a device that is out of reach may well play on
+                    (Some(_), false) if followed => {
+                        stage.connected(Vec::new());
+                        stage.found(None);
+                    }
+                    _ => {}
+                }
+            }
+            let member = member.filter(|_| wanted);
+            followed = member.is_some();
             let follow = async {
                 let Some(member) = &member else {
                     return std::future::pending().await;
                 };
-                account::follow(member, "phone", &self.hurry, |news| self.hear(news)).await;
+                let hear = |news| {
+                    if self.holds(member) {
+                        self.hear(news);
+                    }
+                };
+                account::follow(member, "phone", &self.hurry, hear).await;
                 // the sync finds out by itself that the sign-in ended
                 self.sync_now();
                 std::future::pending::<()>().await
             };
-            let still_playing = |news: &Told| matches!(news.0, Now::Playing(_));
             let changed = async {
                 loop {
                     let told = tokio::select! {
                         told = members.changed() => return told.is_ok(),
                         told = front.changed() => told,
-                        told = news.changed() => told,
+                        told = now.changed() => told,
+                        told = asked.changed() => told,
+                        () = sleep(LOOK), if wanted => Ok(()),
                     };
                     if told.is_err() {
                         return false;
                     }
-                    let now =
-                        *front.borrow_and_update() || still_playing(&news.borrow_and_update());
-                    if now != wanted {
-                        // a song that follows the last one leaves the connection alone
-                        tokio::time::sleep(GAP).await;
-                        if (*front.borrow() || still_playing(&news.borrow())) != wanted {
-                            return true;
-                        }
+                    if self.wants_word() != wanted {
+                        return true;
                     }
                 }
             };
@@ -266,35 +331,42 @@ impl Following {
         }
     }
 
+    fn stage(&self) -> Option<&crate::player::far::Stage> {
+        Some(self.hands.get()?.player.stage())
+    }
+
     /// Takes in what the account tells.
     fn hear(&self, news: News) {
         match news {
             News::Open => {
-                if let Some(hands) = self.hands.get() {
-                    hands.player.stage().opened();
+                if let Some(stage) = self.stage() {
+                    stage.opened();
                 }
+                self.opened.send_modify(|count| *count += 1);
                 self.sync_now();
                 // the account may have forgotten what plays here
-                self.news
-                    .send_if_modified(|(now, _)| matches!(now, Now::Playing(_)));
+                self.outbox
+                    .now
+                    .send_if_modified(|(now, _)| *now != Now::Over);
             }
             News::History => self.sync_now(),
             News::Elsewhere(found) => {
-                if let (Some(found), Some(hands), true) =
-                    (&found, self.hands.get(), *self.front.borrow())
+                let Some(hands) = self.hands.get() else {
+                    return;
+                };
+                hands.player.stage().found(found.map(|found| *found));
+                if *self.front.borrow()
+                    && let Some((slug, id)) = hands.player.stage().song()
+                    && !(hands.metered)()
                 {
-                    (hands.warm)(&found.song);
+                    // in case the listener goes on with it here
+                    hands.player.send_own(Command::Warm { slug, id });
                 }
-                if let Some(hands) = self.hands.get() {
-                    hands.player.stage().found(found.as_deref().cloned());
-                }
-                self.turn(found.map(|found| (*found, Instant::now())));
             }
             News::Devices(devices) => {
-                if let Some(hands) = self.hands.get() {
-                    hands.player.stage().connected(devices);
+                if let Some(stage) = self.stage() {
+                    stage.connected(devices);
                 }
-                self.tell_app(|watcher| watcher.elsewhere());
             }
             News::Order(order) => {
                 if let Order::Volume { percent } = *order {
@@ -306,64 +378,98 @@ impl Following {
             // the phones show no friends
             News::Friends | News::Activity => {}
             News::Taken => {
-                if let Some(hands) = self.hands.get() {
-                    (hands.pause)();
+                if let Some(stage) = self.stage() {
+                    stage.taken();
                 }
             }
         }
     }
 
-    fn turn(&self, found: Option<(Elsewhere, Instant)>) {
-        let mut elsewhere = self
-            .elsewhere
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if elsewhere.is_none() && found.is_none() {
-            return;
+    /// Takes what is meant for other devices to the account in its order, and has the clock of the one on
+    /// the stage go on however slow the network is.
+    pub async fn run_errands(&self, errands: &tokio::sync::Mutex<UnboundedReceiver<Sent>>) {
+        let mut errands = errands.lock().await;
+        let clock = async {
+            loop {
+                sleep(BEAT).await;
+                self.beat();
+            }
+        };
+        tokio::select! {
+            () = self.send_errands(&mut errands) => {}
+            () = clock => {}
         }
-        *elsewhere = found;
-        drop(elsewhere);
-        self.tell_app(|watcher| watcher.elsewhere());
     }
 
-    /// What another device plays, with how far into it that device is by now.
-    fn elsewhere(&self) -> Option<Elsewhere> {
-        let elsewhere = self
-            .elsewhere
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (found, told) = elsewhere.as_ref()?;
-        let mut found = found.clone();
-        if found.playing {
-            found.position_ms += told.elapsed().as_millis() as u64;
+    fn beat(&self) {
+        self.asked
+            .send_if_modified(|asked| asked.take_if(|at| at.elapsed() >= PATIENCE).is_some());
+        if let Some(stage) = self.stage() {
+            stage.tick();
         }
-        if found.song.duration_ms > 0 {
-            found.position_ms = found.position_ms.min(found.song.duration_ms);
-        }
-        Some(found)
     }
 
-    /// Takes the orders for other devices to the account, and has the clock of the one on the stage go on.
-    pub async fn send_orders(&self, orders: &tokio::sync::Mutex<UnboundedReceiver<(i64, Order)>>) {
-        let mut orders = orders.lock().await;
+    async fn send_errands(&self, errands: &mut UnboundedReceiver<Sent>) {
+        let mut waiting = VecDeque::new();
         loop {
-            let order = tokio::select! {
-                order = orders.recv() => order,
-                () = tokio::time::sleep(Duration::from_secs(1)) => {
-                    if let Some(hands) = self.hands.get() {
-                        hands.player.stage().tick();
+            if waiting.is_empty() {
+                let Some(sent) = errands.recv().await else {
+                    return;
+                };
+                waiting.push_back(sent);
+            }
+            while let Ok(sent) = errands.try_recv() {
+                waiting.push_back(sent);
+            }
+            drop_overtaken(&mut waiting);
+            if let (Some(sent), Some(member)) = (waiting.pop_front(), self.member()) {
+                self.run_errand(&member, sent).await;
+            }
+        }
+    }
+
+    /// An order that fails for another reason than a device that is gone changes nothing, and what was
+    /// foreseen of it runs out by itself. An errand is given up by then, since the listener would not
+    /// expect it to be carried out any more.
+    async fn run_errand(&self, member: &Member, (at, errand): Sent) {
+        match errand {
+            Errand::Take => {
+                let wanted = || self.stage().is_none_or(|stage| stage.holds());
+                let told = tokio::select! {
+                    biased;
+                    () = run_out(at) => {
+                        if let Some(stage) = self.stage() {
+                            stage.unheard();
+                        }
+                        false
                     }
-                    continue;
+                    told = take(member, wanted) => told,
+                };
+                if let Some(stage) = self.stage().filter(|_| told) {
+                    stage.took();
                 }
-            };
-            let Some((to, order)) = order else { return };
-            let Some(member) = self.member() else {
-                continue;
-            };
-            if let Err(error) = account::order(&member, to, order).await {
+            }
+            Errand::Order(to, order) => {
+                if left(at).is_zero() {
+                    return log::warn!("account: an order for another device waited too long");
+                }
+                // the answer comes over the connection, which may be closed in the background
+                self.asked.send_replace(Some(Instant::now()));
+                let sent = tokio::select! {
+                    biased;
+                    () = run_out(at) => {
+                        account::reconnect();
+                        return log::warn!("account: an order for another device took too long");
+                    }
+                    sent = deliver(member, to, order, || {
+                        let waits = at.elapsed().is_ok_and(|waited| waited < RETURN);
+                        waits && self.stage().is_some_and(|stage| stage.lists(to))
+                    }) => sent,
+                };
+                let Err(error) = sent else { return };
                 log::warn!("account: the other device cannot be reached: {error:#}");
-                if let Some(hands) = self.hands.get() {
-                    hands.player.stage().lost();
+                if let (Some(Refusal::Away), Some(stage)) = (Refusal::of(&error), self.stage()) {
+                    stage.lost(to);
                 }
             }
         }
@@ -413,14 +519,51 @@ impl Following {
         }
     }
 
-    /// Says what plays, or that nothing does.
-    pub fn plays(&self, now: Now) {
-        self.news.send_replace((now, Instant::now()));
+    /// Passes on what the player here has to say to the other devices for as long as the core runs.
+    pub async fn pass_on(&self) {
+        tokio::join!(
+            account::pass_on(self.outbox.now.subscribe(), || self.member()),
+            self.introduce(),
+            self.tell_rows(),
+        );
     }
 
-    /// Passes on what plays for as long as the core runs.
-    pub async fn pass_on(&self) {
-        account::pass_on(self.news.subscribe(), || self.member()).await;
+    /// Tells the other devices about this one on every new connection and as that changes.
+    async fn introduce(&self) {
+        let mut about = self.outbox.about.subscribe();
+        let mut opened = self.opened.subscribe();
+        let mut tries = 0;
+        loop {
+            let told = tokio::select! {
+                told = opened.changed() => told.map(|()| tries = TRIES),
+                told = about.changed() => told.map(|()| tries = TRIES),
+                () = sleep(SOON), if tries > 0 => Ok(()),
+            };
+            if told.is_err() {
+                return;
+            }
+            // without a connection the account has nothing to keep it with
+            let Some(member) = self.member().filter(|_| *opened.borrow() > 0) else {
+                tries = 0;
+                continue;
+            };
+            let news = about.borrow_and_update().clone();
+            match timeout(TRY, account::introduce(&member, &news)).await {
+                Ok(Ok(())) => tries = 0,
+                failed => {
+                    tries -= 1;
+                    log::debug!("account: cannot tell of this device: {failed:?}");
+                }
+            }
+        }
+    }
+
+    async fn tell_rows(&self) {
+        let mut rows = self.outbox.rows.subscribe();
+        while rows.changed().await.is_ok() {
+            rows.borrow_and_update();
+            self.tell_app(|watcher| watcher.elsewhere());
+        }
     }
 
     /// Tells the account of the favorite songs of every service as they change, and of all of them after
@@ -488,10 +631,11 @@ impl Following {
         tokio::task::spawn_blocking(move || account::keep(&kept))
             .await
             .context("the write stopped")??;
-        *self.state() = State {
-            member: Some(Arc::new(member)),
-            sync: HistorySync::Syncing,
-        };
+        {
+            let mut state = self.state();
+            state.member = Some(Arc::new(member));
+            state.sync = HistorySync::Syncing;
+        }
         self.members.send_modify(|count| *count += 1);
         self.sync_now();
         self.tell_app(|watcher| {
@@ -516,7 +660,9 @@ impl Following {
     async fn part(&self) -> Option<Arc<Member>> {
         let member = self.state().member.take()?;
         self.members.send_modify(|count| *count += 1);
-        self.turn(None);
+        if let Some(stage) = self.stage() {
+            stage.forget();
+        }
         account::forget();
         if let Err(error) = self.history.ask(|store| store.leave()).await {
             log::warn!("account: cannot leave the account: {error:#}");
@@ -540,6 +686,82 @@ impl Following {
     }
 }
 
+/// Has the other devices pause. It tries again until they were told, for as long as that is `wanted`, and
+/// answers whether they were.
+async fn take(member: &Member, wanted: impl Fn() -> bool) -> bool {
+    while wanted() {
+        match timeout(TRY, account::take(member)).await {
+            Ok(Ok(())) => return true,
+            Ok(Err(error)) => {
+                log::warn!("account: cannot pause the other devices: {error:#}");
+                if Refusal::of(&error) == Some(Refusal::SignedOut) {
+                    return false;
+                }
+                sleep(SOON).await;
+            }
+            Err(_) => {
+                log::warn!("account: pausing the other devices took too long");
+                account::reconnect();
+            }
+        }
+    }
+    false
+}
+
+/// Has the device `to` carry out `order`. It is asked again for as long as it is `expected` back, since an
+/// order for a device that is not connected reaches nobody.
+async fn deliver(
+    member: &Member,
+    to: i64,
+    order: Order,
+    expected: impl Fn() -> bool,
+) -> anyhow::Result<()> {
+    loop {
+        let sent = account::order(member, to, order.clone()).await;
+        let away = |error: &anyhow::Error| Refusal::of(error) == Some(Refusal::Away);
+        if !sent.as_ref().is_err_and(away) || !expected() {
+            return sent;
+        }
+        sleep(BEAT).await;
+    }
+}
+
+/// How long an errand from `at` may still take. A clock that was set back says nothing.
+fn left(at: SystemTime) -> Duration {
+    PATIENCE.saturating_sub(at.elapsed().unwrap_or_default())
+}
+
+/// Comes back once an errand from `at` has taken too long. A timer stands still while the phone sleeps,
+/// so it looks at the clock of the day every now and then.
+async fn run_out(at: SystemTime) {
+    loop {
+        let left = left(at);
+        if left.is_zero() {
+            return;
+        }
+        sleep(left.min(BEAT)).await;
+    }
+}
+
+/// Drops the orders from before the phone took playback. One that went out after that would have another
+/// device play along. Of the volumes a slider passed only the last one of a device goes out.
+fn drop_overtaken(waiting: &mut VecDeque<Sent>) {
+    let taken = |(_, errand): &Sent| matches!(errand, Errand::Take);
+    if let Some(last) = waiting.iter().rposition(taken) {
+        waiting.drain(..last);
+    }
+    let mut set = HashSet::new();
+    let mut keep: Vec<bool> = waiting
+        .iter()
+        .rev()
+        .map(|(_, errand)| match errand {
+            Errand::Order(to, Order::Volume { .. }) => set.insert(*to),
+            _ => true,
+        })
+        .collect();
+    waiting.retain(|_| keep.pop().unwrap_or(true));
+}
+
 /// What a failed step of the sign-in tells the listener.
 fn entry(outcome: Result<()>) -> SonoraEntry {
     let Err(error) = outcome else {
@@ -551,7 +773,9 @@ fn entry(outcome: Result<()>) -> SonoraEntry {
         Some(Refusal::Closed) => SonoraEntry::Closed,
         Some(Refusal::WrongCode | Refusal::Expired) => SonoraEntry::WrongCode,
         Some(Refusal::Busy) => SonoraEntry::Busy,
-        Some(Refusal::SignedOut | Refusal::NotAServer) | None => SonoraEntry::Unreachable,
+        Some(Refusal::SignedOut | Refusal::NotAServer | Refusal::Away) | None => {
+            SonoraEntry::Unreachable
+        }
     }
 }
 
@@ -623,36 +847,22 @@ impl Sonora {
         .await
     }
 
-    /// Says whether the app is in front. While it is, and while it plays, the Sonora account tells at
-    /// once what other devices do. Changes made here always go out by themselves.
+    /// Says whether the app is in front. While it is, while it plays and for a while after that, the Sonora
+    /// account tells at once what other devices do. Changes made here always go out by themselves.
     pub fn follow_sonora_account(&self, front: bool) {
         self.following.come_to_front(front);
     }
 
-    /// The other devices of the listener that are connected right now.
-    pub fn other_devices(&self) -> Vec<OtherDevice> {
+    /// The places the music can play at, this phone first. Empty while no other Sonora app of the
+    /// listener is connected. [`SonoraAccountWatcher::elsewhere`] tells when it changed.
+    pub fn device_rows(&self) -> Vec<DeviceRow> {
         self.player.stage().devices()
     }
 
-    /// Chooses where the music plays. The player shows the device `id` and controls it from then on, and
-    /// what plays on the phone goes on there. Nothing stands for this phone, which goes on with what the
-    /// chosen device plays. Answers what the player shows now.
+    /// Moves playback to the device `id`, or to this phone without one, with its whole queue. The player shows
+    /// the other device and controls it once the music arrived there. Answers what the player shows now.
     pub fn choose_device(&self, id: Option<i64>) -> Playback {
-        match id {
-            Some(id) => {
-                if self.player.stage().choose(id) {
-                    self.player.send_own(Command::Aside);
-                }
-            }
-            None if self.player.stage().away() == Some(true) => {
-                if let Some(playback) = self.continue_here() {
-                    return playback;
-                }
-                self.player.stage().come_back();
-            }
-            None => self.player.stage().come_back(),
-        }
-        self.player.playback()
+        self.player.choose(id)
     }
 
     /// Says how loud the phone plays, in percent, whenever that changed.
@@ -660,46 +870,24 @@ impl Sonora {
         self.player.sounds_at(percent.min(100));
     }
 
-    /// Sets the volume of the chosen device, in percent.
+    /// Says which source the lyrics on show for a song are from, as [`Lyrics::source`](crate::Lyrics::source) names it, or that
+    /// none are shown. Other devices show the lyrics of the same source while the song plays here.
+    pub fn tell_lyrics(&self, provider: String, track_id: String, source: Option<String>) {
+        let source = source.map(|title| source_name(&title).to_owned());
+        self.player.shows_lyrics(provider, track_id, source);
+    }
+
+    /// Sets the volume of the device that has playback, in percent.
     pub fn set_away_volume(&self, percent: u8) {
         self.player.stage().set_volume(percent.min(100));
-    }
-}
-
-impl Sonora {
-    /// Goes on here with what another device plays, from where it is there, and has that device pause.
-    /// Answers nothing when there is nothing this phone can play.
-    fn continue_here(&self) -> Option<Playback> {
-        let found = self.following.elsewhere()?;
-        let slug = self.accounts.slug_like(&found.song.provider)?;
-        let of_account = |song: &&account::Song| song.provider == found.song.provider;
-        let tracks: Vec<music::Track> = std::iter::once(&found.song)
-            .chain(found.next.iter().filter(of_account))
-            .map(account::track)
-            .collect();
-        if !tracks.first()?.playable {
-            return None;
-        }
-        if let Some(member) = self.following.member() {
-            self.runtime.spawn(async move {
-                if let Err(error) = account::take(&member).await {
-                    log::warn!("account: cannot pause the other devices: {error:#}");
-                }
-            });
-        }
-        self.player.stage().come_back();
-        Some(self.player.tap(Command::Continue {
-            slug,
-            tracks,
-            at: Duration::from_millis(found.position_ms),
-            began: found.began,
-        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use music::{Track, TrackId};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
     use crate::covers::Covers;
@@ -723,9 +911,217 @@ mod tests {
             ..Default::default()
         };
         history.note("deezer:ada", track, None);
-        let following = Following::of(history.clone(), None);
+        let following = Following::of(history.clone(), None, Outbox::new().0);
         assert!(!history.ask(|store| store.follows()).await.unwrap());
         assert_eq!(following.account(), None);
         assert_eq!(history.names("deezer:ada"), ["a"]);
+    }
+
+    #[test]
+    fn orders_from_before_the_phone_took_playback_stay_here() {
+        assert_eq!(
+            left_of([
+                Errand::Order(1, Order::Next),
+                Errand::Take,
+                Errand::Order(1, Order::Pause),
+            ]),
+            [Errand::Take, Errand::Order(1, Order::Pause)]
+        );
+    }
+
+    #[test]
+    fn only_the_last_volume_of_a_slider_goes_to_a_device() {
+        let volume = |to, percent| Errand::Order(to, Order::Volume { percent });
+        assert_eq!(
+            left_of([
+                volume(1, 10),
+                Errand::Order(1, Order::Next),
+                volume(2, 50),
+                volume(1, 20),
+                volume(1, 30),
+            ]),
+            [Errand::Order(1, Order::Next), volume(2, 50), volume(1, 30)]
+        );
+    }
+
+    /// A server that waits for the test to answer its connections, and somebody signed in there.
+    async fn server() -> (TcpListener, Member) {
+        rustls::crypto::ring::default_provider()
+            .install_default()
+            .ok();
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let member = serde_json::json!({
+            "server": format!("http://{}", server.local_addr().unwrap()),
+            "token": "token",
+            "name": "ada",
+            "email": "ada@example.com",
+        });
+        (server, serde_json::from_value(member).unwrap())
+    }
+
+    /// Takes the next request and answers what it asks for and with what.
+    async fn request(server: &TcpListener) -> (TcpStream, String, String) {
+        let (mut stream, _) = server.accept().await.unwrap();
+        let mut read = vec![0; 16 * 1024];
+        let mut length = 0;
+        let whole = |read: &[u8]| {
+            let text = String::from_utf8_lossy(read).into_owned();
+            let (head, body) = text.split_once("\r\n\r\n")?;
+            let line = |line: &str| line.strip_prefix("content-length: ")?.parse().ok();
+            let due: usize = head.lines().find_map(line).unwrap_or_default();
+            let asked: Vec<_> = head.split(' ').take(2).collect();
+            (body.len() >= due).then(|| (asked.join(" "), body.to_owned()))
+        };
+        loop {
+            length += stream.read(&mut read[length..]).await.unwrap();
+            if let Some((asked, body)) = whole(&read[..length]) {
+                return (stream, asked, body);
+            }
+        }
+    }
+
+    /// Answers the next request with `status` and tells what it asked for.
+    async fn answer(server: &TcpListener, status: &str) -> (String, String) {
+        let (mut stream, asked, body) = request(server).await;
+        let answer = format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        (asked, body)
+    }
+
+    /// Opens the connection the next request asks for, over which the account tells its events.
+    async fn opens(server: &TcpListener) -> TcpStream {
+        const LIVE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+        let (mut stream, asked, _) = request(server).await;
+        assert_eq!(asked, "GET /api/live?kind=phone");
+        stream.write_all(LIVE).await.unwrap();
+        stream
+    }
+
+    #[tokio::test]
+    async fn the_other_devices_are_asked_to_pause_again_only_while_that_is_wanted() {
+        let (server, member) = server().await;
+        assert!(!take(&member, || false).await);
+        let serving = async {
+            answer(&server, "429 Too Many Requests").await;
+            answer(&server, "204 No Content").await
+        };
+        let (told, (asked, _)) = tokio::join!(take(&member, || true), serving);
+        assert!(told);
+        assert_eq!(asked, "POST /api/playing/take");
+    }
+
+    #[tokio::test]
+    async fn an_order_waits_for_a_device_that_is_expected_back() {
+        let (server, member) = server().await;
+        let serving = async {
+            answer(&server, "404 Not Found").await;
+            answer(&server, "204 No Content").await
+        };
+        let (sent, (asked, _)) = tokio::join!(deliver(&member, 1, Order::Next, || true), serving);
+        assert!(sent.is_ok());
+        assert_eq!(asked, "POST /api/playing/order");
+        let gone = answer(&server, "404 Not Found");
+        let (sent, _) = tokio::join!(deliver(&member, 1, Order::Next, || false), gone);
+        assert_eq!(Refusal::of(&sent.unwrap_err()), Some(Refusal::Away));
+    }
+
+    #[tokio::test]
+    async fn an_errand_that_waited_while_the_phone_slept_does_not_go_out() {
+        let (server, member) = server().await;
+        let following = Following::of(history(), None, Outbox::new().0);
+        let at = SystemTime::now() - PATIENCE;
+        for errand in [Errand::Take, Errand::Order(1, Order::Next)] {
+            following.run_errand(&member, (at, errand)).await;
+        }
+        let asked = timeout(Duration::from_millis(200), server.accept()).await;
+        assert!(asked.is_err());
+    }
+
+    #[tokio::test]
+    async fn every_new_connection_hears_of_this_phone_first() {
+        let (server, member) = server().await;
+        let (outbox, _errands) = Outbox::new();
+        let following = Following::of(history(), Some(member), outbox.clone());
+        following.come_to_front(true);
+        let serving = async {
+            for _ in 0..2 {
+                let stream = opens(&server).await;
+                // one that fails is told again
+                for status in ["503 Service Unavailable", "204 No Content"] {
+                    let (asked, body) = answer(&server, status).await;
+                    assert_eq!(asked, "PUT /api/live");
+                    assert!(body.contains("\"idle\":true"), "{body}");
+                }
+                drop(stream);
+                following.reconnected();
+            }
+            let _stream = opens(&server).await;
+            answer(&server, "204 No Content").await;
+            outbox.about.send_modify(|about| about.idle = false);
+            let (_, body) = answer(&server, "204 No Content").await;
+            assert!(body.contains("\"idle\":false"), "{body}");
+        };
+        tokio::select! {
+            () = following.listen() => unreachable!(),
+            () = following.pass_on() => unreachable!(),
+            () = serving => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_rests_stays_connected_for_a_while() {
+        let following = Following::of(history(), None, Outbox::new().0);
+        assert!(!following.wants_word());
+        following.come_to_front(true);
+        assert!(following.wants_word());
+        following.come_to_front(false);
+        assert!(following.wants_word());
+        let playing = Now::Playing(Box::default());
+        let now = &following.outbox.now;
+        now.send_replace((playing, Instant::now()));
+        assert!(following.wants_word());
+        let paused = Now::Paused(Box::default());
+        now.send_replace((paused, Instant::now()));
+        assert!(following.wants_word());
+        let rested = SystemTime::now() - LINGER;
+        following.state().rested = Some(rested + Duration::from_secs(60));
+        assert!(following.wants_word());
+        following.state().rested = Some(rested);
+        assert!(!following.wants_word());
+    }
+
+    #[tokio::test]
+    async fn an_order_from_the_lock_screen_opens_the_connection_its_answer_comes_over() {
+        let (server, member) = server().await;
+        let following = Following::of(history(), Some(member), Outbox::new().0);
+        let (errands, waiting) = tokio::sync::mpsc::unbounded_channel();
+        let waiting = tokio::sync::Mutex::new(waiting);
+        let asked = async {
+            let early = timeout(Duration::from_millis(200), server.accept()).await;
+            assert!(early.is_err(), "nobody is there for the word of others");
+            errands
+                .send((SystemTime::now(), Errand::Order(1, Order::Next)))
+                .unwrap();
+            let mut paths = Vec::new();
+            for _ in 0..2 {
+                paths.push(answer(&server, "204 No Content").await.0);
+            }
+            paths.sort();
+            paths
+        };
+        tokio::select! {
+            () = following.listen() => unreachable!(),
+            () = following.run_errands(&waiting) => unreachable!(),
+            paths = asked => {
+                assert_eq!(paths, ["GET /api/live?kind=phone", "POST /api/playing/order"]);
+            }
+        }
+    }
+
+    fn left_of<const N: usize>(errands: [Errand; N]) -> Vec<Errand> {
+        let now = SystemTime::now();
+        let mut waiting = errands.into_iter().map(|errand| (now, errand)).collect();
+        drop_overtaken(&mut waiting);
+        waiting.into_iter().map(|(_, errand)| errand).collect()
     }
 }
