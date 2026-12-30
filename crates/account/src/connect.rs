@@ -10,10 +10,14 @@ use std::time::{Duration, SystemTime};
 
 use music::connect::{self, Command, DeviceKind, QueuedTrack, Repeat, Snapshot, Start};
 use music::{Track, TrackId};
-use serde::{Deserialize, Serialize};
+use rooms::seat::Seat;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use wire::{Device, Elsewhere, MOST_NEXT, Order, Song, Spot};
+
+use crate::place::Refused;
 
 /// How many bytes of a digest are told.
 const DIGEST: usize = 16;
@@ -118,6 +122,19 @@ pub struct About {
     /// Whether it has no music to go on with that the others were told of. This is so once it was opened anew
     /// or another device took the music over.
     pub idle: bool,
+    /// The listener's place in a Sonora Session, while the app has it.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub seat: Option<Seat>,
+    /// The last thing asked of it about sessions that it could not do.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub refused: Option<Refused>,
+    /// Whether it takes [`Order::Session`].
+    pub sessions: bool,
+}
+
+/// Reads what a newer app may tell in another form as nothing, so the rest of its word still counts.
+fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
+    Value::deserialize(from).map(|told| serde_json::from_value(told).ok())
 }
 
 impl About {
@@ -155,7 +172,12 @@ impl Companion {
                 },
                 volume: 1.,
             },
-            about: about.and_then(|about| About::deserialize(about).ok()),
+            about: about
+                .and_then(|about| About::deserialize(about).ok())
+                .map(|about| About {
+                    seat: about.seat.and_then(Seat::vetted),
+                    ..about
+                }),
         }
     }
 

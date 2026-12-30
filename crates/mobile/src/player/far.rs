@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use account::connect::{self as sonora, About, Access, Companion, Handover, Login, There};
-use account::{Device, Elsewhere, GAP, Now, Order, Song, Spot, Told};
+use account::place::{Answer, Arrival, Place, Refused};
+use account::{Device, Elsewhere, GAP, Now, Order, SessionAsk, Song, Spot, Told};
 use logic::connect::{
     HOLD, Held, Shift, Shifting, current_id, jumped, seeked, skipped_back, skipped_forward, started,
 };
@@ -20,11 +21,13 @@ use logic::queue::{QueueKind, QueuePlacement, gap_target};
 use logic::station::Station;
 use music::TrackId;
 use music::connect::{Collection, QueuedTrack, Shuffle, Snapshot, Start};
+use rooms::seat::Seat;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
 use super::handed::{self, Handed};
+use super::listening::{Ask, Seating, denied};
 use super::{
     Command, Handle, Listener, Origin, Playback, PlayerNotice, Problem, Queue, Queued, QueuedAs,
     RESTART_AFTER, SessionNotice, Shown, Status, Together, connected, millis, repeated,
@@ -225,6 +228,17 @@ struct State {
     looked_up: HashSet<(String, String)>,
     /// What playlists are called, by account and id.
     names: HashMap<(String, String), String>,
+    /// The Sonora Session another device is in for the listener.
+    place: Place,
+    /// The place the phone's own player has in one, once the server let it in.
+    seat: Option<Seat>,
+    /// Whether that player was told to take the place in `place` over and has yet to get it.
+    taking: bool,
+    /// The last request of another device about a session that the player could not carry out.
+    refused: Option<Refused>,
+    /// How the player itself stands with a session, and what the app was told of that last.
+    own_session: Together,
+    session: Together,
 }
 
 impl State {
@@ -403,6 +417,9 @@ impl Stage {
             logins: logins.map(|(_, login)| login).collect(),
             listed: Vec::new(),
             idle: !state.held,
+            seat: state.seat.clone().map(Seat::told),
+            refused: state.refused.clone(),
+            sessions: true,
         };
         self.outbox.about.send_if_modified(|told| {
             let changed = *told != about;
@@ -430,9 +447,167 @@ impl Stage {
         (state.took, state.contested) = (None, false);
         (state.leaving, state.moving) = (false, None);
         state.forget_foreseen();
+        let there = state.told.as_ref().map(|(there, _)| there);
+        let song = there.and_then(|there| current_id(&there.state));
+        let arrival = Arrival {
+            song: song.map(|id| TrackId::Provider(id.to_owned())),
+            handed: false,
+        };
+        self.take_place(state, arrival);
         self.introduce(state);
         self.outbox.send(Errand::Take);
         self.list(state);
+    }
+
+    /// Has the player here go on in the session another device was in, since the music is here now.
+    fn take_place(&self, state: &mut State, arrival: Arrival) {
+        if state.taking || state.seat.is_some() {
+            return;
+        }
+        let Some(seat) = state.place.take() else {
+            return;
+        };
+        state.taking = true;
+        // it stays on show until the player tells of the place itself
+        state.place.pass(seat.clone());
+        let ask = Ask::TakeOver(Box::new(seat), arrival);
+        self.commands.send(Command::Session(ask)).ok();
+    }
+
+    /// Brings the session on show in line with what the other devices tell of theirs. Answers what the
+    /// listener is to hear of a request that failed.
+    fn mind_place(&self, state: &mut State) -> Option<SessionNotice> {
+        let leader = state.playing_elsewhere().map(|(leader, _)| leader.id);
+        let answer = state.place.follow(&state.companions, leader);
+        let overtaken = state.seat.as_ref().is_some_and(|seat| {
+            Place::is_overtaken(&seat.ticket, &state.companions, leader, state.held)
+        });
+        if overtaken {
+            self.commands.send(Command::Session(Ask::StepDown)).ok();
+        }
+        Some(match answer? {
+            Answer::Refused(refused) => {
+                let provider = refused.provider.as_deref();
+                denied(refused.reason, |slug| self.service(slug), provider)
+            }
+            Answer::Silent => SessionNotice::Failed,
+        })
+    }
+
+    fn service(&self, slug: &str) -> String {
+        let provider = self.accounts.provider(slug);
+        provider.map_or_else(|_| slug.to_owned(), |provider| provider.name().to_owned())
+    }
+
+    /// Takes in what the player here tells of its place in a session.
+    pub(super) fn seated(&self, news: Seating) {
+        let mut state = self.state();
+        match news {
+            Seating::Here(seat) => {
+                if let Some(seat) = &seat {
+                    state.place.settle(&seat.ticket);
+                    state.taking = false;
+                }
+                state.seat = seat.map(|seat| *seat);
+            }
+            Seating::Over(ticket) => {
+                (state.seat, state.taking) = (None, false);
+                state.place.leave(ticket);
+            }
+            Seating::Passed(seat) => {
+                (state.seat, state.taking) = (None, false);
+                state.place.pass(*seat);
+            }
+            Seating::Refused(refused) => state.refused = Some(refused),
+        }
+        self.introduce(&state);
+        let notice = self.mind_place(&mut state);
+        drop(state);
+        self.show_session();
+        if let Some(notice) = notice {
+            self.listener.session_notice(notice);
+        }
+    }
+
+    /// Tells the app of the session the listener is in, on this phone or on another device.
+    fn show_session(&self) {
+        let _telling = self.telling();
+        self.present_session();
+    }
+
+    /// Does the work of [`Self::show_session`] for whoever holds `telling`.
+    fn present_session(&self) {
+        let mut state = self.state();
+        let session = match (&state.own_session, state.place.seat()) {
+            (Together::Apart, Some(seat)) => {
+                let mut seat = seat.clone();
+                seat.reconnecting |= state.place.is_away();
+                Together::of(&seat, |slug| self.service(slug))
+            }
+            (Together::Apart, None) if state.place.is_asking() => Together::Joining,
+            (own, _) => own.clone(),
+        };
+        if state.session == session {
+            return;
+        }
+        state.session = session.clone();
+        drop(state);
+        self.listener.session(session);
+    }
+
+    /// Has the device that is in the session, or the one with the music, do what the listener `ask`s here.
+    /// Answers false when that is up to the player of this phone.
+    fn asks(&self, ask: &Ask) -> bool {
+        let mut state = self.state();
+        if state.seat.is_some() || state.own_session != Together::Apart {
+            return false;
+        }
+        let ask = match ask {
+            Ask::Start if state.place.seat().is_some() => return true,
+            Ask::Start => SessionAsk::Start,
+            Ask::Join(code) => {
+                let code: String = code.chars().filter(char::is_ascii_digit).collect();
+                let same = state
+                    .place
+                    .seat()
+                    .is_some_and(|seat| seat.room.code == code);
+                if code.len() != rooms::room::CODE_LENGTH || same {
+                    return true;
+                }
+                SessionAsk::Join { code }
+            }
+            Ask::Leave => SessionAsk::Leave,
+            Ask::Remove(member) => SessionAsk::Kick {
+                member: member.clone(),
+            },
+            Ask::For(..) | Ask::TakeOver(..) | Ask::StepDown => return false,
+        };
+        let leaves = ask == SessionAsk::Leave;
+        if leaves && state.place.is_asking() {
+            state.place.give_up();
+            drop(state);
+            self.show_session();
+            return true;
+        }
+        let hosting = state.place.seat().map(|seat| seat.room.hosting());
+        let leader = state.playing_elsewhere().map(|(leader, _)| leader.id);
+        match state.place.target(&state.companions, leader) {
+            Some(id) => {
+                let order = state.place.ask(ask);
+                self.outbox.send(Errand::Order(id, order));
+            }
+            None if leaves && hosting.is_some() => state.place.forget_seat(),
+            None => return false,
+        }
+        drop(state);
+        self.show_session();
+        if let Some(hosting) = hosting.filter(|_| leaves) {
+            self.listener.session_notice(match hosting {
+                true => SessionNotice::Ended,
+                false => SessionNotice::Left,
+            });
+        }
+        true
     }
 
     /// Gives playback up, since another device has it or nothing is left to play here.
@@ -456,7 +631,8 @@ impl Stage {
             *now == Now::Over
         });
         state.leaving = self.own_wants_play();
-        if state.leaving {
+        // the session is not to hear of the pause, nor to start the music here again
+        if state.leaving || state.seat.is_some() {
             self.commands.send(Command::Aside).ok();
         }
     }
@@ -497,6 +673,9 @@ impl Stage {
     pub fn taken(&self) {
         let mut state = self.state();
         if !state.held {
+            if state.seat.is_some() {
+                self.commands.send(Command::Aside).ok();
+            }
             return;
         }
         if state.took.is_none() {
@@ -627,10 +806,14 @@ impl Stage {
         state.knows_devices = true;
         self.adopt(&mut state);
         self.look_up(&mut state);
+        let notice = self.mind_place(&mut state);
         drop(state);
         self.show();
         if let Some(device) = lost {
             self.listener.problem(Problem::DeviceLost { device });
+        }
+        if let Some(notice) = notice {
+            self.listener.session_notice(notice);
         }
     }
 
@@ -659,6 +842,7 @@ impl Stage {
     pub fn forget(&self) {
         let mut state = self.state();
         state.companions.clear();
+        state.place = Place::default();
         (state.told, state.moving, state.returning) = (None, None, None);
         state.forget_foreseen();
         drop(state);
@@ -926,6 +1110,11 @@ impl Stage {
 
     /// Takes playback for music that another device had, which the player here has yet to load.
     fn expect(&self, state: &mut State) {
+        let arrival = Arrival {
+            song: None,
+            handed: true,
+        };
+        self.take_place(state, arrival);
         self.claim(state);
         state.starting = Some(Instant::now() + PATIENCE);
     }
@@ -949,6 +1138,7 @@ impl Stage {
         let mut state = self.state();
         let name = state.companion(id).map(|own| own.device.name.clone());
         let moving = state.moving.take_if(|moving| moving.to == id).is_some();
+        let asked = state.place.unreached().is_some();
         let shown = self.away(&state).is_some_and(|away| away.there.id == id);
         state.companions.retain(|companion| companion.id != id);
         state.returning.take_if(|returning| returning.id == id);
@@ -961,7 +1151,7 @@ impl Stage {
         self.adopt(&mut state);
         drop(state);
         self.show();
-        if let Some(device) = name.filter(|_| moving || shown) {
+        if let Some(device) = name.filter(|_| moving || shown || asked) {
             self.listener.problem(Problem::DeviceLost { device });
         }
     }
@@ -992,6 +1182,7 @@ impl Stage {
     /// takes back what a device ignored.
     pub fn tick(&self) {
         self.give_up_waiting();
+        self.wait_for_place();
         let telling = self.telling();
         let mut state = self.state();
         let name = |state: &State, id: i64| {
@@ -1043,6 +1234,20 @@ impl Stage {
             let state = &there.state;
             self.listener
                 .progress(millis(state.live_position()), millis(state.duration));
+        }
+    }
+
+    /// Drops what the other devices did not tell in time about a session.
+    fn wait_for_place(&self) {
+        let mut state = self.state();
+        if !state.place.waits() || !state.knows_devices {
+            return;
+        }
+        let notice = self.mind_place(&mut state);
+        drop(state);
+        self.show_session();
+        if let Some(notice) = notice {
+            self.listener.session_notice(notice);
         }
     }
 
@@ -1209,6 +1414,7 @@ impl Stage {
         drop(state);
         self.listener.playback(playback);
         self.listener.queue(queue);
+        self.present_session();
     }
 
     /// The player on the stage and its queue.
@@ -1221,6 +1427,9 @@ impl Stage {
     /// Sends `command` to the device on the stage and shows what it leads to. Answers false for one that the
     /// phone's own player carries out.
     pub fn takes(&self, command: &Command) -> bool {
+        if let Command::Session(ask) = command {
+            return self.asks(ask);
+        }
         let mut state = self.state();
         self.call_off(&mut state, command);
         let Some(away) = self.away(&state) else {
@@ -1683,7 +1892,9 @@ impl Listener for Stage {
     }
 
     fn session(&self, together: Together) {
-        self.listener.session(together);
+        let _telling = self.telling();
+        self.state().own_session = together;
+        self.present_session();
     }
 
     fn session_notice(&self, notice: SessionNotice) {
@@ -1760,6 +1971,10 @@ impl Handle {
             Order::Unknown => {
                 return log::warn!("connect: a newer app asked for something unknown");
             }
+            Order::Session { ask, id } => match Ask::of(ask, id) {
+                Some(ask) => Command::Session(ask),
+                None => return,
+            },
             order => Command::Asked(order),
         };
         self.send_own(command);
