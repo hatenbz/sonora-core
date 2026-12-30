@@ -478,6 +478,14 @@ pub struct Past {
     pub song: Song,
 }
 
+/// An entry of `GET /api/feed`: what a friend with a public profile played.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Echo {
+    pub person: Person,
+    #[serde(flatten)]
+    pub past: Past,
+}
+
 /// A friend's invitation to their Sonora Session.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invited {

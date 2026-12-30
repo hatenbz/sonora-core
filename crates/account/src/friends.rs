@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result};
 use music::answer::Bounded as _;
 use reqwest::{Method, Url};
 use serde::de::DeserializeOwned;
-use wire::{Asked, Befriended, Friends, Invitation, Past, Person, Profile, Ranked, Stats};
+use wire::{Asked, Befriended, Echo, Friends, Invitation, Past, Person, Profile, Ranked, Stats};
 
 use crate::{Member, signed};
 
@@ -90,6 +90,12 @@ pub async fn friends(member: &Member) -> Result<Friends> {
         .json_within()
         .await
         .context("cannot read the friends")
+}
+
+/// What the friends with a public profile played lately, the newest first. An album that one of them
+/// played in a row is one entry.
+pub async fn feed(member: &Member) -> Result<Vec<Echo>> {
+    read(member, "/api/feed", &[]).await
 }
 
 /// Public profiles whose name begins with `text`, a few at most. Whoever the listener asked already is
@@ -202,6 +208,16 @@ mod tests {
             "/api/friends/a%2Fb%3Fc/invite"
         );
         assert_eq!(listener("a/b", Some("plays")), "/api/listeners/a%2Fb/plays");
+    }
+
+    #[test]
+    fn an_entry_of_the_feed_tells_the_friend_from_the_song() {
+        let entry = r#"{"person": {"name": "ada", "face": null, "open": true, "status": ""}, "at": 5,
+            "provider": "", "track": "", "name": "Alison", "artists": [], "album": "Souvlaki",
+            "duration_ms": 1}"#;
+        let entry: Echo = serde_json::from_str(entry).unwrap();
+        assert_eq!(entry.person.name, "ada");
+        assert_eq!((entry.past.at, &*entry.past.song.name), (5, "Alison"));
     }
 
     #[test]
