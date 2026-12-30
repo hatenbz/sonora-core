@@ -157,7 +157,8 @@ impl Deck {
         let known = self.word.as_ref().is_some_and(|word| {
             word.status == self.status
                 && word.volume == volume
-                && word.lyrics == lyrics
+                // a pause told again would count as later than one on another device since
+                && (word.lyrics == lyrics || !line.state.playing)
                 && (&word.line.slug, word.line.began) == (&line.slug, line.began)
                 && line.state.change(&word.line.state).is_none()
         });

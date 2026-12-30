@@ -323,6 +323,15 @@ async fn the_source_of_the_lyrics_goes_with_the_song_they_are_of() {
     phone.rig.send(Command::Next);
     phone.settle().await;
     assert_eq!(phone.told().unwrap().lyrics, None);
+    // a paused song is not told again for its lyrics alone
+    phone.rig.send(Command::Pause);
+    phone.settle().await;
+    shows(&phone, "b");
+    phone.settle().await;
+    assert_eq!(phone.told().unwrap().lyrics, None);
+    phone.rig.send(Command::Toggle);
+    phone.settle().await;
+    assert_eq!(phone.told().unwrap().lyrics.as_deref(), Some("LrcLib"));
 }
 
 #[tokio::test]
