@@ -8,6 +8,7 @@
 //! opens go through [`decode::Decoded`] rather than a type of its own.
 
 pub mod aac;
+mod ape;
 pub mod audio;
 pub mod decode;
 pub mod equalizer;

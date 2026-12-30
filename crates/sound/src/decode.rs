@@ -132,6 +132,7 @@ pub struct Decoded {
 }
 
 enum Inner {
+    Ape(Box<crate::ape::Ape>),
     Whole(rodio::Decoder<'static, Media>),
     Trimmed(Trimmed<rodio::Decoder<'static, Media>>),
 }
@@ -142,6 +143,23 @@ impl Decoded {
         Self {
             codec: decoder.codec_params().and_then(Codec::of),
             inner: Inner::Whole(decoder),
+        }
+    }
+
+    /// Opens a seekable Monkey's Audio stream at its file signature.
+    pub fn ape(media: Media) -> anyhow::Result<Self> {
+        Ok(Self {
+            inner: Inner::Ape(Box::new(crate::ape::Ape::new(media)?)),
+            codec: None,
+        })
+    }
+
+    /// The decoder's duration, when known.
+    pub fn total_duration(&self) -> Option<Duration> {
+        match &self.inner {
+            Inner::Ape(source) => Some(source.duration()),
+            Inner::Whole(source) => source.total_duration(),
+            Inner::Trimmed(source) => source.total_duration(),
         }
     }
 
@@ -165,6 +183,7 @@ impl Decoded {
 
     pub fn channels(&self) -> u16 {
         match &self.inner {
+            Inner::Ape(source) => source.channels(),
             Inner::Whole(decoder) => decoder.channels().get(),
             Inner::Trimmed(trimmed) => trimmed.channels().get(),
         }
@@ -172,6 +191,7 @@ impl Decoded {
 
     pub fn sample_rate(&self) -> u32 {
         match &self.inner {
+            Inner::Ape(source) => source.sample_rate(),
             Inner::Whole(decoder) => decoder.sample_rate().get(),
             Inner::Trimmed(trimmed) => trimmed.sample_rate().get(),
         }
@@ -184,6 +204,7 @@ impl Decoded {
 
     pub fn try_seek(&mut self, position: Duration) -> Result<(), SeekError> {
         match &mut self.inner {
+            Inner::Ape(source) => source.try_seek(position),
             Inner::Whole(decoder) => decoder.try_seek(position),
             Inner::Trimmed(trimmed) => trimmed.try_seek(position),
         }
@@ -193,6 +214,7 @@ impl Decoded {
     /// hands the buffer back. Fewer than `wanted` means the track ended.
     pub fn take(&mut self, wanted: usize, gain: f32, samples: Vec<f32>) -> Vec<f32> {
         match &mut self.inner {
+            Inner::Ape(source) => fill(source, wanted, gain, samples),
             Inner::Whole(decoder) => fill(decoder, wanted, gain, samples),
             Inner::Trimmed(trimmed) => fill(trimmed, wanted, gain, samples),
         }
@@ -200,7 +222,12 @@ impl Decoded {
 }
 
 /// [`Decoded::take`] for one kind of source.
-fn fill(source: &mut impl Source, wanted: usize, gain: f32, mut samples: Vec<f32>) -> Vec<f32> {
+fn fill(
+    source: &mut impl Iterator<Item = f32>,
+    wanted: usize,
+    gain: f32,
+    mut samples: Vec<f32>,
+) -> Vec<f32> {
     for sample in source.by_ref().take(wanted) {
         samples.push(sample * gain);
     }

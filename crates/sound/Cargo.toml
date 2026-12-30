@@ -9,6 +9,7 @@ agent.workspace = true
 # `zeroize` wipes the key schedule of a sealed spool when it drops.
 aes = { workspace = true, features = ["zeroize"] }
 anyhow.workspace = true
+ape-decoder.workspace = true
 ardftsrc.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
