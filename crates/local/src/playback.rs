@@ -18,7 +18,6 @@ use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use engine::{self, Fetch, Loudness};
 use music::{Ask, Encoding, PlaybackFactory, TrackId, stations};
-use rodio::Source as _;
 use sound::decode::{self, Decoded, Media};
 use sound::radio::Tuned;
 
@@ -36,11 +35,8 @@ pub struct Loaded {
     tuned: Option<Tuned>,
     /// The decoder the load built to learn the length, which the first open takes, so starting
     /// the track opens and probes nothing on the audio thread. Later opens build their own.
-    decoder: Arc<Mutex<Option<Decoder>>>,
+    decoder: Arc<Mutex<Option<Decoded>>>,
 }
-
-/// A decoder over a local file.
-type Decoder = rodio::Decoder<'static, Media>;
 
 /// Starts the engine that plays files and radio stations, which needs no sign-in.
 pub fn factory() -> Arc<dyn PlaybackFactory> {
@@ -141,7 +137,7 @@ impl Fetch for Local {
         {
             log::warn!("playback: cannot start {id} at {}s: {error}", at.as_secs());
         }
-        Some(Decoded::new(decoder))
+        Some(decoder)
     }
 }
 
@@ -179,12 +175,19 @@ fn counted_length(path: &Path) -> Option<Duration> {
 /// Opens a local file and builds its decoder, reading the tag in front of the audio and the
 /// first frame through the same open file. A file whose length had to be `counted` is opened
 /// without its size, since the decoder would guess a length from it and cut the song off there.
-fn decode(path: &Path, counted: bool) -> Result<Decoder> {
+fn decode(path: &Path, counted: bool) -> Result<Decoded> {
     let mut file =
         std::fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let length = file.metadata().ok().map(|meta| meta.len());
 
     let tag = wire::id3v2_end_in(&mut file, path);
+    file.seek(SeekFrom::Start(tag))?;
+    let mut signature = [0; 4];
+    if file.read_exact(&mut signature).is_ok() && signature == *b"MAC " {
+        file.seek(SeekFrom::Start(tag))?;
+        return Decoded::ape(Media::new(BufReader::new(Audio { file, skip: tag })))
+            .context("cannot decode monkey's audio");
+    }
     let skip = wire::decodable_from(&mut file, tag);
     file.seek(SeekFrom::Start(skip))
         .with_context(|| format!("cannot read {}", path.display()))?;
@@ -198,12 +201,55 @@ fn decode(path: &Path, counted: bool) -> Result<Decoder> {
     if let Some(length) = length.filter(|_| !counted) {
         builder = builder.with_byte_len(length.saturating_sub(skip));
     }
-    builder.build().context("cannot decode audio")
+    builder
+        .build()
+        .map(Decoded::new)
+        .context("cannot decode audio")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two-second synthetic fixture has stereo impulses at the start and at 1.75 s.
+    #[tokio::test]
+    async fn ape_plays_and_seeks_past_its_embedded_wav_header() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("track.ape");
+        std::fs::write(
+            &path,
+            include_bytes!("../tests/fixtures/stereo-markers.ape"),
+        )
+        .unwrap();
+
+        let id = TrackId::Local(path);
+        let loaded = Local.load(&id, Ask::default()).await.unwrap();
+        assert_eq!(loaded.length, Some(Duration::from_secs(2)));
+
+        let mut source = Local.open(&id, &loaded, Duration::ZERO).unwrap();
+        let pcm = source.take(200_000, 1., Vec::new());
+        assert_eq!(pcm.len(), 176_400);
+        assert_eq!(&pcm[..2], &[0.25, -0.25]);
+        assert_eq!(&pcm[154_350..154_352], &[0.5, -0.5]);
+        assert_eq!(pcm.iter().filter(|&&sample| sample != 0.).count(), 4);
+
+        let mut source = Local
+            .open(&id, &loaded, Duration::from_millis(1750))
+            .unwrap();
+        assert_eq!(source.take(2, 1., Vec::new()), [0.5, -0.5]);
+    }
+
+    #[test]
+    fn ape_is_identified_after_a_leading_id3_tag() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("track");
+        let mut bytes = b"ID3\x04\0\0\0\0\0\x01\0".to_vec();
+        bytes.extend_from_slice(include_bytes!("../tests/fixtures/stereo-markers.ape"));
+        std::fs::write(&path, bytes).unwrap();
+
+        let mut source = decode(&path, false).unwrap();
+        assert_eq!(source.take(2, 1., Vec::new()), [0.25, -0.25]);
+    }
 
     /// `count` silent MP3 frames of 1152 samples at 44.1 kHz, with the bitrate `index` names and
     /// the length that gives them.

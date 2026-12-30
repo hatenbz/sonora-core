@@ -122,6 +122,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "ape-decoder"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95097ef8efebf7b1e1d638b77935cfce25576163614427b464efe256bb8b2ec1"
+dependencies = [
+ "crc32fast",
+ "md-5 0.10.6",
+]
+
+[[package]]
 name = "apple"
 version = "0.55.1"
 dependencies = [
@@ -939,7 +949,7 @@ dependencies = [
  "futures",
  "jiff",
  "log",
- "md-5",
+ "md-5 0.11.0",
  "music",
  "reqwest 0.13.5",
  "rodio",
@@ -2126,6 +2136,16 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "md-5"
+version = "0.10.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
+dependencies = [
+ "cfg-if",
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "md-5"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
@@ -2618,7 +2638,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "log",
- "md-5",
+ "md-5 0.11.0",
  "rand 0.10.5",
  "reqwest 0.13.5",
  "serde",
@@ -3583,7 +3603,7 @@ dependencies = [
  "hyper",
  "jiff",
  "log",
- "md-5",
+ "md-5 0.11.0",
  "music",
  "open",
  "percent-encoding",
@@ -3888,6 +3908,7 @@ dependencies = [
  "agent",
  "alsa",
  "anyhow",
+ "ape-decoder",
  "ardftsrc",
  "async-trait",
  "bytes",
@@ -4329,7 +4350,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4408,7 +4429,7 @@ dependencies = [
  "futures",
  "jiff",
  "log",
- "md-5",
+ "md-5 0.11.0",
  "music",
  "open",
  "reqwest 0.13.5",
@@ -5479,7 +5500,7 @@ dependencies = [
 [[package]]
 name = "ytmusic"
 version = "0.1.0"
-source = "git+https://github.com/sonorahq/ytmusic-rs?rev=f2f65a713e097698a18e8a30689a48c09da22923#f2f65a713e097698a18e8a30689a48c09da22923"
+source = "git+https://github.com/sonorahq/ytmusic-rs?rev=8f7571d9fc0430ef8ebd8e30cb0429ea6a0146ee#8f7571d9fc0430ef8ebd8e30cb0429ea6a0146ee"
 dependencies = [
  "anyhow",
  "async-trait",
