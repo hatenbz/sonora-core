@@ -18,7 +18,8 @@ use archive::history::Store;
 use music::answer::Bounded as _;
 use music::cover::is_public;
 use music::{
-    ArtistRef, Isrc, ItemId, Track, TrackId, UNKNOWN_ARTIST, credentials, link, picture, tls,
+    ArtistRef, Isrc, ItemId, SongRef, Track, TrackId, UNKNOWN_ARTIST, credentials, link, picture,
+    tls,
 };
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -26,12 +27,14 @@ use wire::{AskCode, Enter, Entered, Synced};
 
 pub use archive::history::Favorite;
 pub use browser::Browser;
-pub use friends::{befriend, dismiss, friends, invite, named, unfriend};
+pub use friends::{
+    Glance, befriend, dismiss, feed, friends, glance, invite, named, suggest, unfriend,
+};
 pub use live::{News, follow, introduce, order, pass_orders, take};
 pub use now::{GAP, Now, Told, pass_on};
 pub use wire::{
-    Artist, Asked, Device, Elsewhere, Friend, Friends, Heard, Invited, MOST_NEXT, Order, Person,
-    Playing, Repeat, Song, Spot,
+    Amount, Artist, Asked, Bar, Device, Echo, Elsewhere, Friend, Friends, Heard, Invited,
+    MOST_NEXT, Order, Past, Person, Playing, Ranked, Repeat, Song, Spot, Stats,
 };
 
 /// The official server.
@@ -66,13 +69,12 @@ struct Profile {
 impl Member {
     /// The address of the listener's page.
     pub fn page(&self) -> String {
-        format!("{}/user/{}", self.server, self.name)
+        self.page_of(&self.name)
     }
 
     /// The address of the listener's picture, when they have one.
     pub fn picture(&self) -> Option<String> {
-        let face = self.face.as_ref()?;
-        Some(format!("{}/api/faces/{face}", self.server))
+        Some(self.face(self.face.as_deref()?))
     }
 }
 
@@ -219,8 +221,20 @@ pub fn restore() -> Option<Member> {
     let member: Member = serde_json::from_slice(&body)
         .inspect_err(|error| log::warn!("account: cannot read the sign-in: {error}"))
         .ok()?;
-    picture::trust(&member.server);
+    trust(&member.server);
     Some(member)
+}
+
+/// The address the pictures of the accounts on `server` lie under.
+fn faces(server: &str) -> String {
+    format!("{server}/api/faces/")
+}
+
+/// Lets pictures load from `server`, and lets other listeners name the picture of their account
+/// there.
+fn trust(server: &str) {
+    picture::trust(server);
+    picture::share(&faces(server));
 }
 
 /// Forgets the sign-in of this device.
@@ -312,6 +326,22 @@ pub fn track(song: &Song) -> Track {
         explicit: song.explicit,
         ..Track::default()
     }
+}
+
+/// What finds `song` on another service, or `None` for a song without a title.
+pub fn song_ref(song: &Song) -> Option<SongRef> {
+    let artists = song.artists.iter().map(|artist| artist.name.trim());
+    (!song.name.trim().is_empty()).then(|| SongRef {
+        title: song.name.clone(),
+        artists: artists
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        album: song.album.clone(),
+        duration: music::length(Duration::from_millis(song.duration_ms)),
+        isrc: song.isrc.as_deref().and_then(Isrc::read),
+        explicit: song.explicit,
+    })
 }
 
 /// Whether the slugs `one` and `other` stand for the same service. A second account with a service has a

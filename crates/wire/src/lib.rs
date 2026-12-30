@@ -409,6 +409,83 @@ pub struct Friend {
     pub now: Option<Heard>,
 }
 
+/// `GET /api/listeners/{name}`: the page of a listener. The server answers only for a public one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    #[serde(flatten)]
+    pub person: Person,
+    /// What `GET /api/banners/{banner}` answers the wide picture of the page to.
+    pub banner: Option<String>,
+    /// How far down the banner the part on show stands, in percent.
+    pub banner_y: u8,
+    /// What they wrote about themselves, at any length.
+    pub about: String,
+    /// An address they want others to visit, or nothing.
+    pub link: String,
+    /// When the account was made, in milliseconds since the epoch.
+    pub created: i64,
+    /// How many songs they played and how many they love.
+    pub plays: u64,
+    pub loves: u64,
+}
+
+/// How often something was played, and for how long.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Amount {
+    pub plays: u64,
+    pub ms: u64,
+}
+
+/// What was played from one moment to the next bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Bar {
+    /// In milliseconds since the epoch.
+    pub from: i64,
+    #[serde(flatten)]
+    pub amount: Amount,
+}
+
+/// `GET /api/stats?by={name}`: what a listener played in a stretch of time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stats {
+    pub total: Amount,
+    /// The stretch in equal parts, the oldest first. A week has a bar a day.
+    pub bars: Vec<Bar>,
+}
+
+/// A place in `GET /api/charts/{of}?by={name}`: an artist, an album or a song.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ranked {
+    pub name: String,
+    /// The artist of an album or a song.
+    pub by: Option<String>,
+    pub cover: Option<String>,
+    #[serde(flatten)]
+    pub amount: Amount,
+}
+
+/// A play in `GET /api/listeners/{name}/plays`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Past {
+    /// When it began, in milliseconds since the epoch.
+    pub at: i64,
+    #[serde(flatten)]
+    pub song: Song,
+}
+
+/// An entry of `GET /api/feed`: what a friend with a public profile played.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Echo {
+    pub person: Person,
+    #[serde(flatten)]
+    pub past: Past,
+}
+
 /// A friend's invitation to their Sonora Session.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invited {
