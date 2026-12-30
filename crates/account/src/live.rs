@@ -65,6 +65,7 @@ pub enum News {
 pub async fn follow(member: &Member, kind: &str, hurry: &Notify, mut tell: impl FnMut(News)) {
     let mut wait = SOON;
     let mut there = Instant::now();
+    let mut said = None;
     loop {
         // a call from before this connection is not about it
         tokio::select! {
@@ -90,7 +91,14 @@ pub async fn follow(member: &Member, kind: &str, hurry: &Notify, mut tell: impl 
                 continue;
             }
             Some(Err(error)) if Refusal::of(&error) == Some(Refusal::SignedOut) => return,
-            Some(Err(error)) => log::debug!("account: the connection ended: {error:#}"),
+            Some(Err(error)) => {
+                // a server that refuses every try is told of once
+                let why = format!("{error:#}");
+                if opened.is_some() || said.as_ref() != Some(&why) {
+                    log::info!("account: the connection ended: {why}");
+                }
+                said = Some(why);
+            }
             Some(Ok(())) => {}
         }
         if opened.is_none() {
@@ -134,6 +142,7 @@ async fn listen(member: &Member, kind: &str, mut tell: impl FnMut(News)) -> Resu
         .await
         .context("the server does not answer")??;
     note(&member.server, true);
+    log::info!("account: connected to the other devices");
     tell(News::Open);
     let mut events = Events::default();
     loop {
@@ -156,8 +165,9 @@ async fn listen(member: &Member, kind: &str, mut tell: impl FnMut(News)) -> Resu
                     tell(News::Elsewhere(elsewhere));
                 }
                 "devices" => {
-                    let devices =
+                    let devices: Vec<Device> =
                         serde_json::from_str(&data).context("cannot read the other devices")?;
+                    log::info!("account: {} other devices are connected", devices.len());
                     tell(News::Devices(devices));
                 }
                 "order" => match serde_json::from_str(&data) {
