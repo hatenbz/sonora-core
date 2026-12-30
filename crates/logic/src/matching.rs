@@ -126,9 +126,10 @@ pub async fn find(song: &SongRef, here: Here<'_>) -> Result<Option<Hit>> {
 }
 
 /// Finds `song` on the provider `here` like [`find`], on the release it was shared from when the
-/// provider has it. One recording can be on several releases, so the search is asked too when no
-/// song under the ISRC is on that release. A song from another release is the answer only when
-/// neither has the right one.
+/// provider has it. One recording can be on several releases, and a reissue can have an ISRC of its
+/// own, so the search is asked too when no song under the ISRC is on that release, by the title and
+/// then with the album. A song from another release is the answer only when none of them has the right
+/// one.
 pub async fn find_release(song: &SongRef, here: Here<'_>) -> Result<Option<Hit>> {
     let mut elsewhere = None;
     if let (Some(isrc), Some(lookup)) = (&song.isrc, here.isrc) {
@@ -140,19 +141,23 @@ pub async fn find_release(song: &SongRef, here: Here<'_>) -> Result<Option<Hit>>
             Err(error) => log::debug!("matching: cannot look {isrc} up: {error:#}"),
         }
     }
-    let found = match here.api.search(&query(song)).await {
-        Ok(found) => found,
-        Err(error) if elsewhere.is_some() => {
-            log::debug!("matching: cannot search for the release: {error:#}");
-            return Ok(elsewhere);
+    let title = query(song);
+    let with_album = format!("{title} {}", song.album);
+    for asked in [title, with_album] {
+        let found = match here.api.search(&asked).await {
+            Ok(found) => found,
+            Err(error) if elsewhere.is_some() => {
+                log::debug!("matching: cannot search for the release: {error:#}");
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        match best_release(song, found, Proof::Name) {
+            Some(hit) if on_release(song, &hit.track) => return Ok(Some(hit)),
+            hit => elsewhere = elsewhere.or(hit),
         }
-        Err(error) => return Err(error),
-    };
-    let named = best_release(song, found, Proof::Name);
-    Ok(match named {
-        Some(hit) if on_release(song, &hit.track) => Some(hit),
-        named => elsewhere.or(named),
-    })
+    }
+    Ok(elsewhere)
 }
 
 /// Whether `track` is on the release `song` was shared from. A song that names no album fits any
