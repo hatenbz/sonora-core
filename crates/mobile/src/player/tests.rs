@@ -2167,6 +2167,23 @@ async fn a_new_session_of_the_account_gets_a_new_engine() {
     assert_eq!(rig.calls(), "stop, start, load b");
 }
 
+/// The engine keeps what it fetched ahead and what was refused, so a new one starts over.
+#[tokio::test]
+async fn a_song_of_another_device_is_fetched_by_the_engine_of_the_new_session() {
+    let warm = || Command::Warm {
+        slug: "one".into(),
+        id: TrackId::from("x"),
+    };
+    let mut rig = Rig::new();
+    rig.album(&["a", "b"], 0).send(Command::Pause);
+    rig.calls();
+    rig.send(warm());
+    assert_eq!(rig.calls(), "fetch x");
+    rig.sign_in("one", Features::default());
+    rig.send(warm());
+    assert_eq!(rig.calls(), "stop, start, fetch x");
+}
+
 #[tokio::test]
 async fn signing_out_drops_the_queue_and_the_engine() {
     let mut rig = Rig::new();
