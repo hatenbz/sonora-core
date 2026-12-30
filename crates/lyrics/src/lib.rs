@@ -218,7 +218,8 @@ pub fn rank(query: &LyricsQuery, hits: Vec<LyricsHit>) -> Vec<LyricsHit> {
     rank_with_priority(query, hits, &[], Preference::SourceOrder)
 }
 
-/// Ranks hits best first and removes duplicates. Synced lyrics beat plain ones, which beat
+/// Ranks hits best first. A text that one source has twice is kept once, while two sources with the
+/// same text both stay, since their times can differ. Synced lyrics beat plain ones, which beat
 /// cut-short ones, and the kinds `preference` names beat every other synced one. Within one of
 /// those kinds the source earlier in `priority` wins, and the match score, which favours
 /// word-by-word timing, settles the rest. Sources missing from `priority` come after the rest.
@@ -264,7 +265,7 @@ pub fn rank_with_priority(
     scored
         .into_iter()
         .map(|(_, _, _, hit)| hit)
-        .filter(|hit| seen.insert(fingerprint(&hit.lyrics)))
+        .filter(|hit| seen.insert((hit.source, fingerprint(&hit.lyrics))))
         .collect()
 }
 
@@ -971,6 +972,25 @@ mod tests {
             hit("Jaded", "Spiritbox", 263, true),
         ];
         assert_eq!(rank(&query(), hits).len(), 1);
+    }
+
+    #[test]
+    fn the_same_text_from_two_sources_stays_with_both() {
+        let from = |source, start| {
+            let mut hit = hit("Jaded", "Spiritbox", 263, true);
+            hit.source = source;
+            hit.lyrics = Lyrics::Synced {
+                lines: vec![line(start, 261, "the same words")].into(),
+            };
+            hit
+        };
+        let hits = vec![from("second", 1), from("first", 2), from("second", 3)];
+        let priority = ["first", "second"].map(str::to_owned);
+
+        let ranked = rank_with_priority(&query(), hits, &priority, Preference::SourceOrder);
+
+        let sources: Vec<_> = ranked.iter().map(|hit| hit.source).collect();
+        assert_eq!(sources, ["first", "second"]);
     }
 
     #[test]
