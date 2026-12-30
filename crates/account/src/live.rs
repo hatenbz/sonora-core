@@ -111,10 +111,10 @@ pub async fn follow(member: &Member, kind: &str, hurry: &Notify, mut tell: impl 
             false => (wait * 2).min(NEAR),
         };
         let waited = async {
-            // a short gap goes unnoticed, and a longer one leaves nothing to rely on
+            // one pause, in which the devices count as gone only from the moment the gap got too long
             let left = GONE.saturating_sub(there.elapsed());
+            sleep(left.min(wait)).await;
             if left <= wait {
-                sleep(left).await;
                 // in this order, since a device that is out of reach may well play on
                 tell(News::Devices(Vec::new()));
                 tell(News::Elsewhere(None));
@@ -312,6 +312,8 @@ impl Events {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -426,7 +428,70 @@ mod tests {
             () = following => panic!("nobody was signed out"),
             gap = serving => gap,
         };
-        assert!(gap >= GONE - SOON, "gone after {gap:?}");
+        let expected = GONE - SOON..GONE + SOON;
+        assert!(expected.contains(&gap), "gone after {gap:?}");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_just_went_away_is_asked_with_pauses() {
+        const LIVE: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+        let (listener, member) = server().await;
+        let (hurry, opened) = (Notify::new(), Notify::new());
+        let tries = Cell::new(0);
+        let following = follow(&member, "phone", &hurry, |news| match news {
+            News::Open => opened.notify_one(),
+            // told after every try that failed
+            News::History => tries.set(tries.get() + 1),
+            _ => {}
+        });
+        let serving = async {
+            drop(answer(&listener, LIVE).await);
+            opened.notified().await;
+            drop(listener);
+            sleep(Duration::from_secs(5)).await;
+        };
+        tokio::select! {
+            () = following => panic!("nobody was signed out"),
+            () = serving => {}
+        }
+        let tries = tries.get();
+        assert!((1..=3).contains(&tries), "{tries} tries in five seconds");
+    }
+
+    #[tokio::test]
+    async fn a_short_gap_goes_unnoticed_and_a_new_network_ends_it_at_once() {
+        const LIVE: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+        let (listener, member) = server().await;
+        let address = listener.local_addr().unwrap();
+        let (hurry, opened, tried) = (Notify::new(), Notify::new(), Notify::new());
+        let following = follow(&member, "phone", &hurry, |news| match news {
+            News::Open => opened.notify_one(),
+            News::History => tried.notify_one(),
+            news => panic!("told of a short gap: {news:?}"),
+        });
+        let serving = async {
+            drop(answer(&listener, LIVE).await);
+            opened.notified().await;
+            drop(listener);
+            tokio::time::pause();
+            let broke = Instant::now();
+            while broke.elapsed() < GONE / 2 {
+                tried.notified().await;
+            }
+            assert!(broke.elapsed() < GONE, "the gap was not short");
+            // the pause after this try has only begun
+            let listener = TcpListener::bind(address).await.unwrap();
+            tokio::time::resume();
+            let returned = Instant::now();
+            hurry.notify_one();
+            let _stream = answer(&listener, LIVE).await;
+            opened.notified().await;
+            assert!(returned.elapsed() < SOON, "a pause was waited out");
+        };
+        tokio::select! {
+            () = following => panic!("nobody was signed out"),
+            () = serving => {}
+        }
     }
 
     #[tokio::test]
