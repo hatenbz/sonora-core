@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
+use reqwest::header::CACHE_CONTROL;
 use reqwest::{Method, StatusCode};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -133,6 +134,8 @@ async fn listen(member: &Member, kind: &str, mut tell: impl FnMut(News)) -> Resu
         .get(format!("{}/api/live", member.server))
         .bearer_auth(&member.token)
         .query(&[("kind", kind)])
+        // a proxy that compresses the events may hold them back until the connection ends
+        .header(CACHE_CONTROL, "no-transform")
         .timeout(FOREVER);
     let asked = send(asked, |status| {
         note(&member.server, status != StatusCode::NOT_FOUND);
@@ -364,6 +367,21 @@ mod tests {
             () = following => panic!("nobody was signed out"),
             () = serving => {}
         }
+    }
+
+    #[tokio::test]
+    async fn proxies_are_asked_to_leave_the_events_as_they_are() {
+        let (listener, member) = server().await;
+        let serving = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut asked = Vec::new();
+            while !asked.ends_with(b"\r\n\r\n") {
+                assert!(stream.read_buf(&mut asked).await.unwrap() > 0);
+            }
+            String::from_utf8(asked).unwrap().to_lowercase()
+        };
+        let (_, asked) = tokio::join!(listen(&member, "phone", |_| {}), serving);
+        assert!(asked.contains("\r\ncache-control: no-transform\r\n"));
     }
 
     #[tokio::test]
