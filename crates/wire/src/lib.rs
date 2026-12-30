@@ -407,6 +407,10 @@ pub struct Friend {
     pub person: Person,
     #[serde(default)]
     pub now: Option<Heard>,
+    /// Whether they are signed in to a Sonora app, which it takes to join a Session. An older server
+    /// does not say.
+    #[serde(default)]
+    pub app: Option<bool>,
 }
 
 /// `GET /api/listeners/{name}`: the page of a listener. The server answers only for a public one.
