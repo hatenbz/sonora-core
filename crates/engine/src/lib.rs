@@ -2092,10 +2092,11 @@ mod tests {
         player.preload(&one, false).unwrap();
         fetch.fetched(&one, 1).await;
         player.preload(&one, false).unwrap();
-        // commands are taken in order, so the second ask for one was over before this one
+        // another preload would cancel a second fetch before it is counted
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fetch.loads_of(&one), 1);
         player.preload(&two, false).unwrap();
         fetch.fetched(&two, 1).await;
-        assert_eq!(fetch.loads_of(&one), 1);
 
         player.load_paused_at(&two, Duration::ZERO).unwrap();
         until(&mut events, |event| matches!(event, PlaybackEvent::Gated)).await;
