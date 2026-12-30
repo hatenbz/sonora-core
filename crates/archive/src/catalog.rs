@@ -10,7 +10,8 @@ use music::Features;
 use music::features::SongPages;
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Credit,
-    GenreDetail, ItemId, MediaKind, MusicApi, Playlist, PlaylistDetail, PlaylistPreview, Track,
+    GenreDetail, ItemId, MediaKind, MusicApi, Playlist, PlaylistDetail, PlaylistPreview,
+    SavedArtist, Track,
 };
 use tokio::sync::mpsc;
 
@@ -44,6 +45,10 @@ trait CatalogBackend: Send + Sync {
     }
 
     async fn artist(&self, id: &str) -> Result<Artist>;
+
+    async fn similar_artists(&self, _id: &str) -> Result<Vec<SavedArtist>> {
+        Ok(Vec::new())
+    }
 
     async fn artist_catalogue(&self, _id: &str, _known: &[Track]) -> Result<ArtistCatalogue> {
         Ok(ArtistCatalogue::default())
@@ -118,6 +123,9 @@ impl CatalogBackend for ApiBackend {
 
     async fn artist(&self, id: &str) -> Result<Artist> {
         self.0.artist(id).await
+    }
+    async fn similar_artists(&self, id: &str) -> Result<Vec<SavedArtist>> {
+        self.0.similar_artists(id).await
     }
     async fn artist_catalogue(&self, id: &str, known: &[Track]) -> Result<ArtistCatalogue> {
         self.0.artist_catalogue(id, known).await
@@ -285,6 +293,7 @@ pub struct CatalogSource {
     backend: Arc<dyn CatalogBackend>,
     artists: CatalogCache<Artist>,
     catalogues: CatalogCache<ArtistCatalogue>,
+    similar_artists: CatalogCache<Vec<SavedArtist>>,
     artist_songs: CatalogCache<Vec<Track>>,
     artist_profiles: CatalogCache<ArtistProfile>,
     albums: CatalogCache<AlbumDetail>,
@@ -344,6 +353,7 @@ impl CatalogSource {
             backend,
             artists: CatalogCache::new(ARTISTS),
             catalogues: CatalogCache::new(ARTISTS),
+            similar_artists: CatalogCache::new(ARTISTS),
             artist_songs: CatalogCache::new(ARTIST_SONGS),
             artist_profiles: CatalogCache::new(ARTIST_PROFILES),
             albums: CatalogCache::new(ALBUMS),
@@ -389,6 +399,7 @@ impl CatalogSource {
     pub async fn invalidate_artist(&self, id: &str) {
         self.artists.invalidate(id).await;
         self.catalogues.invalidate(id).await;
+        self.similar_artists.invalidate(id).await;
         self.artist_songs.invalidate(id).await;
     }
 
@@ -434,6 +445,17 @@ impl CatalogSource {
                 self.backend
                     .artist_catalogue_with_preview(id, known, preview),
             )
+            .await
+    }
+
+    pub fn peek_similar_artists(&self, id: &str) -> Option<Arc<Vec<SavedArtist>>> {
+        self.similar_artists.peek(id)
+    }
+
+    /// The artists the provider lists as similar, read apart from the rest of the artist's page.
+    pub async fn similar_artists(&self, id: &str) -> Result<Arc<Vec<SavedArtist>>> {
+        self.similar_artists
+            .load(id, self.backend.similar_artists(id))
             .await
     }
 

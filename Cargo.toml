@@ -170,8 +170,8 @@ symphonia = { version = "0.6.1", default-features = false, features = [
 symphonia-adapter-libopus = "0.3"
 tempfile = "3.27"
 unicode-normalization = "0.1"
-spotiffi = { git = "https://github.com/sonorahq/spotiffi", rev = "3527217da4752195ae3bb711457000748f49b972" }
-ytmusic = { git = "https://github.com/sonorahq/ytmusic-rs", rev = "775c3a23de295cce4483429e919ee39c1225e898" }
+spotiffi = { git = "https://github.com/sonorahq/spotiffi", rev = "67e71daa6eb039152e768b9268c1ee4ca89a47c2" }
+ytmusic = { git = "https://github.com/sonorahq/ytmusic-rs", rev = "f2f65a713e097698a18e8a30689a48c09da22923" }
 uniffi = "0.33"
 
 percent-encoding = "2.3"
@@ -231,7 +231,7 @@ rodio = { git = "https://github.com/sonorahq/rodio", rev = "5c27c839ddc4eb779536
 # its streams instead of `cpal-pulseaudio-<pid>`, so Discord's screen share and volume mixers see
 # Sonora, a rename of a PulseAudio stream while it plays, and an AVFoundation output on macOS,
 # which Spatialize Stereo needs.
-cpal = { git = "https://github.com/sonorahq/cpal", rev = "1be948b02370287ca34d83690c8f3405826de42e" }
+cpal = { git = "https://github.com/sonorahq/cpal", rev = "82285d3098bb826d32c04477ddd8c9169428e334" }
 # pulseaudio 0.3.2 renaming a stream by its channel, which is how servers look it up, rather than
 # its sink-input index, so volume mixers can show the playing song. It also reads the negative
 # sink states pipewire-pulse sends for a sink in error, which otherwise fail the whole device list.

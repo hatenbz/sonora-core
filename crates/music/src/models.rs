@@ -438,6 +438,13 @@ impl Track {
         self.id.as_ref().is_some_and(|own| own == id)
     }
 
+    /// True when both tracks credit one artist, or name their artists in the same words. A service may
+    /// list one artist under two ids, and some tracks carry no separate credits.
+    pub fn shares_artist(&self, other: &Track) -> bool {
+        share_artist(&self.artist_refs, &other.artist_refs)
+            || !self.artists.is_empty() && self.artists.eq_ignore_ascii_case(&other.artists)
+    }
+
     /// The name split into the title and its subtitle, with the space between them left on the
     /// title. The subtitle is empty when there is none.
     pub fn title_parts(&self) -> (&str, &str) {
@@ -609,6 +616,9 @@ pub struct Playlist {
     /// The provider chooses the tracks itself, as for a Navidrome smart playlist, so none can
     /// be added, removed or moved by hand even by its owner.
     pub read_only: bool,
+    /// The provider fills the playlist from rules, as Navidrome and Plex do. A playlist can be
+    /// read-only without them, such as another user's.
+    pub smart: bool,
     /// Revision of the provider snapshot used to build this playlist.
     #[serde(skip)]
     pub revision: Option<Vec<u8>>,
@@ -805,16 +815,19 @@ impl Album {
     /// True when this album credits at least one artist `other` credits. Two credits with
     /// ids match by id, and a credit without one matches by name, ignoring case.
     pub fn shares_artist(&self, other: &Album) -> bool {
-        self.artist_refs.iter().any(|mine| {
-            other
-                .artist_refs
-                .iter()
-                .any(|theirs| match (&mine.id, &theirs.id) {
-                    (Some(mine), Some(theirs)) => mine == theirs,
-                    _ => !mine.name.is_empty() && mine.name.eq_ignore_ascii_case(&theirs.name),
-                })
-        })
+        share_artist(&self.artist_refs, &other.artist_refs)
     }
+}
+
+/// Whether the two lists credit one artist, by id where both credits have one and by name, ignoring
+/// case, where one has none.
+fn share_artist(ours: &[ArtistRef], others: &[ArtistRef]) -> bool {
+    ours.iter().any(|mine| {
+        others.iter().any(|theirs| match (&mine.id, &theirs.id) {
+            (Some(mine), Some(theirs)) => mine == theirs,
+            _ => !mine.name.is_empty() && mine.name.eq_ignore_ascii_case(&theirs.name),
+        })
+    })
 }
 
 /// The label MusicBrainz tags a release with when it has none.
@@ -1238,6 +1251,14 @@ impl Lyrics {
         match self {
             Self::Plain { .. } => false,
             Self::Synced { lines } => lines.iter().any(LyricsLine::worded),
+        }
+    }
+
+    /// Whether the sheet tells a second singer's lines apart from the lead's.
+    pub fn duet(&self) -> bool {
+        match self {
+            Self::Plain { .. } => false,
+            Self::Synced { lines } => lines.iter().any(|line| !line.voice.lead()),
         }
     }
 

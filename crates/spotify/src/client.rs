@@ -79,6 +79,10 @@ impl MusicApi for SpotifyClient {
         artists::artist(&self.session, artist_id).await
     }
 
+    async fn similar_artists(&self, artist_id: &str) -> Result<Vec<SavedArtist>> {
+        artists::similar_artists(&self.session, artist_id).await
+    }
+
     async fn artist_catalogue(&self, artist_id: &str, known: &[Track]) -> Result<ArtistCatalogue> {
         artists::catalogue(&self.session, artist_id, known.to_vec(), None).await
     }

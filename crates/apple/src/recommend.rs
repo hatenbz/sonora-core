@@ -233,6 +233,28 @@ pub(crate) async fn all_artist_tracks(client: &AppleClient, artist_id: &str) -> 
     ))
 }
 
+/// Up to `SUGGESTIONS` artists Apple lists as similar. An artist who is in the library alone has none.
+pub(crate) async fn similar_artists(
+    client: &AppleClient,
+    artist_id: &str,
+) -> Result<Vec<SavedArtist>> {
+    let Some(artist_id) = in_catalog(client, artist_id).await? else {
+        return Ok(Vec::new());
+    };
+    let path = client.catalog(&format!("/artists/{}", escape::component(&artist_id)));
+    let body = client.get(&path, &[("views", "similar-artists")]).await?;
+    let answered: wire::Answer = wire::answer(&body);
+    let found = answered
+        .data
+        .first()
+        .context("apple music has no such artist")?;
+    Ok(wire::view(found, "similar-artists")
+        .iter()
+        .filter_map(wire::similar_artist)
+        .take(SUGGESTIONS)
+        .collect())
+}
+
 /// The catalog id of an artist, or nothing for one the listener has in the library alone.
 async fn in_catalog(client: &AppleClient, artist_id: &str) -> Result<Option<String>> {
     match AppleClient::is_mine(artist_id) {
