@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result};
 use music::answer::Bounded as _;
 use reqwest::{Method, Url};
 use serde::de::DeserializeOwned;
-use wire::{Asked, Befriended, Echo, Friends, Invitation, Past, Person, Profile, Ranked, Stats};
+use wire::{Asked, Befriended, Echo, Friends, Invitation, Past, Person, Profile};
 
 use crate::{Member, signed};
 
@@ -20,6 +20,11 @@ impl Member {
         format!("{}/api/banners/{banner}", self.server)
     }
 
+    /// The address of a small version of the wide picture `banner` names in the list of friends.
+    pub fn small_banner(&self, banner: &str) -> String {
+        format!("{}/small", self.banner(banner))
+    }
+
     /// The address of the page of the listener called `name`, which only shows for a public profile.
     pub fn page_of(&self, name: &str) -> String {
         format!("{}/{name}", self.server)
@@ -30,10 +35,6 @@ impl Member {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Glance {
     pub profile: Profile,
-    /// What they played in the last seven days, with a bar a day.
-    pub week: Stats,
-    /// The artists they played most in the last month.
-    pub artists: Vec<Ranked>,
     /// The latest songs they played, the newest first.
     pub recent: Vec<Past>,
 }
@@ -43,23 +44,10 @@ pub struct Glance {
 pub async fn glance(member: &Member, name: &str) -> Result<Glance> {
     let page = listener(name, None);
     let plays = listener(name, Some("plays"));
-    let zone = jiff::tz::TimeZone::system();
-    let sums = |range| {
-        let zone = zone.iana_name().unwrap_or("UTC");
-        [("by", name), ("range", range), ("zone", zone)]
-    };
-    let (week, month) = (sums("week"), sums("month"));
     let counted = [("counted", "true")];
-    let (profile, week, artists, recent) = tokio::join!(
-        read(member, &page, &[]),
-        read(member, "/api/stats", &week),
-        read(member, "/api/charts/artists", &month),
-        read(member, &plays, &counted),
-    );
+    let (profile, recent) = tokio::join!(read(member, &page, &[]), read(member, &plays, &counted),);
     Ok(Glance {
         profile: profile?,
-        week: or_nothing(week),
-        artists: or_nothing(artists),
         recent: or_nothing(recent),
     })
 }
@@ -181,6 +169,8 @@ fn below(root: &str, name: &str, rest: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use wire::Stats;
+
     use super::*;
 
     #[test]

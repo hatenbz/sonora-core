@@ -411,6 +411,14 @@ pub struct Friend {
     /// does not say.
     #[serde(default)]
     pub app: Option<bool>,
+    /// What `GET /api/banners/{banner}/small` answers the wide picture of their page to, if they have
+    /// one.
+    #[serde(default)]
+    pub banner: Option<String>,
+    /// How far down the banner the part on show stands, in percent. An older server, which does not
+    /// say whether there is a banner either, leaves it out.
+    #[serde(default)]
+    pub banner_y: Option<u8>,
 }
 
 /// `GET /api/listeners/{name}`: the page of a listener. The server answers only for a public one.
