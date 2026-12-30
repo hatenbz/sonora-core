@@ -53,6 +53,8 @@ pub struct SonoraAccount {
     /// The address of their page.
     pub page: String,
     pub sync: HistorySync,
+    /// Whether Sonora Remote is on, which [`Sonora::set_sonora_remote`] switches.
+    pub remote: bool,
 }
 
 /// How the history here stands next to the one the account holds.
@@ -82,7 +84,7 @@ pub enum SonoraEntry {
 /// Hears of the Sonora account. Called from a background thread.
 #[uniffi::export(with_foreign)]
 pub trait SonoraAccountWatcher: Send + Sync {
-    /// The phone was signed in or out, or the sync stands differently.
+    /// The phone was signed in or out, the sync stands differently or Sonora Remote was switched.
     fn changed(&self);
     /// The history holds other plays than before, as those of another device.
     fn history_changed(&self);
@@ -134,15 +136,20 @@ pub(crate) struct Following {
     opened: watch::Sender<u64>,
     /// Counts the sign-ins and sign-outs.
     members: watch::Sender<u64>,
+    /// Whether Sonora Remote is on. The account counts every open connection as a device that can be
+    /// controlled, so there is none without it.
+    remote: watch::Sender<bool>,
     /// What moves the player.
     hands: OnceLock<Hands>,
     watcher: Mutex<Option<Arc<dyn SonoraAccountWatcher>>>,
 }
 
 impl Following {
-    /// Takes up the sign-in of the last launch. It reads a small file.
-    pub fn open(history: Arc<History>, outbox: Arc<Outbox>) -> Self {
-        Self::of(history, account::restore(), outbox)
+    /// Takes up the sign-in of the last launch, with Sonora Remote on or off. It reads a small file.
+    pub fn open(history: Arc<History>, outbox: Arc<Outbox>, remote: bool) -> Self {
+        let following = Self::of(history, account::restore(), outbox);
+        following.remote.send_replace(remote);
+        following
     }
 
     fn of(history: Arc<History>, member: Option<Member>, outbox: Arc<Outbox>) -> Self {
@@ -176,6 +183,7 @@ impl Following {
             asked: watch::Sender::new(None),
             opened: watch::Sender::default(),
             members: watch::Sender::default(),
+            remote: watch::Sender::new(true),
             hands: OnceLock::new(),
             watcher: Mutex::default(),
         };
@@ -246,8 +254,21 @@ impl Following {
         }
     }
 
+    /// Switches Sonora Remote on or off. The history is kept in step either way.
+    pub fn share_playback(&self, on: bool) {
+        // before the connection opens, which has the others pause for a phone that plays
+        if let Some(stage) = self.stage() {
+            stage.take_part(on);
+        }
+        if self.remote.send_replace(on) != on {
+            self.sync_now();
+            self.tell_app(|watcher| watcher.changed());
+        }
+    }
+
     /// Takes what moves the player. Called once.
     pub fn take_hands(&self, hands: Hands) {
+        hands.player.stage().take_part(*self.remote.borrow());
         self.hands.set(hands).ok();
     }
 
@@ -272,14 +293,16 @@ impl Following {
         let mut front = self.front.subscribe();
         let mut asked = self.asked.subscribe();
         let mut members = self.members.subscribe();
+        let mut remote = self.remote.subscribe();
         let mut followed = false;
         loop {
             members.borrow_and_update();
+            let shares = *remote.borrow_and_update();
             let wanted = self.wants_word();
-            let member = self.member();
+            let member = self.member().filter(|_| shares);
             if let Some(stage) = self.stage() {
                 match (&member, wanted) {
-                    // what was on its way here as the phone was signed out
+                    // what was on its way here as the phone was signed out or Sonora Remote switched off
                     (None, _) => stage.forget(),
                     // in this order, since a device that is out of reach may well play on
                     (Some(_), false) if followed => {
@@ -309,6 +332,7 @@ impl Following {
                 loop {
                     let told = tokio::select! {
                         told = members.changed() => return told.is_ok(),
+                        told = remote.changed() => return told.is_ok(),
                         told = front.changed() => told,
                         told = now.changed() => told,
                         told = asked.changed() => told,
@@ -475,7 +499,8 @@ impl Following {
         }
     }
 
-    /// Syncs whenever that is asked for and after every change made here.
+    /// Syncs whenever that is asked for and after every change made here. While the app is in front without
+    /// Sonora Remote it also does so every now and then, since nothing tells it of a change made elsewhere.
     pub async fn keep_up(&self) {
         let settled = || async {
             self.history.edited().await;
@@ -483,10 +508,11 @@ impl Following {
         };
         loop {
             let failed = self.state().sync == HistorySync::Waiting;
+            let unaware = !*self.remote.borrow() && *self.front.borrow();
             tokio::select! {
                 () = self.due.notified() => {}
                 () = settled() => {}
-                () = tokio::time::sleep(AGAIN), if failed => {}
+                () = tokio::time::sleep(AGAIN), if failed || unaware => {}
             }
             if let Some(member) = self.member() {
                 self.sync(member).await;
@@ -543,7 +569,8 @@ impl Following {
                 return;
             }
             // without a connection the account has nothing to keep it with
-            let Some(member) = self.member().filter(|_| *opened.borrow() > 0) else {
+            let connects = *opened.borrow() > 0 && *self.remote.borrow();
+            let Some(member) = self.member().filter(|_| connects) else {
                 tries = 0;
                 continue;
             };
@@ -682,6 +709,7 @@ impl Following {
             email: member.email.clone(),
             page: member.page(),
             sync: state.sync,
+            remote: *self.remote.borrow(),
         })
     }
 }
@@ -853,8 +881,16 @@ impl Sonora {
         self.following.come_to_front(front);
     }
 
+    /// Switches Sonora Remote, by which the listener's devices share one playback and control each other. A phone
+    /// without it plays by itself: the others do not see it, and the account does not tell what plays here right
+    /// now. The history is kept in step either way.
+    pub fn set_sonora_remote(&self, on: bool) {
+        self.accounts.settings.set_remote(on);
+        self.following.share_playback(on);
+    }
+
     /// The places the music can play at, this phone first. Empty while no other Sonora app of the
-    /// listener is connected. [`SonoraAccountWatcher::elsewhere`] tells when it changed.
+    /// listener is connected and while Sonora Remote is off. [`SonoraAccountWatcher::elsewhere`] tells when it changed.
     pub fn device_rows(&self) -> Vec<DeviceRow> {
         self.player.stage().devices()
     }
@@ -1064,6 +1100,28 @@ mod tests {
         tokio::select! {
             () = following.listen() => unreachable!(),
             () = following.pass_on() => unreachable!(),
+            () = serving => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_phone_without_sonora_remote_has_no_connection() {
+        let (server, member) = server().await;
+        let following = Following::of(history(), Some(member), Outbox::new().0);
+        following.come_to_front(true);
+        let serving = async {
+            let mut stream = opens(&server).await;
+            following.share_playback(false);
+            let ended = timeout(Duration::from_secs(5), stream.read(&mut [0; 16])).await;
+            assert!(matches!(ended, Ok(Ok(0) | Err(_))));
+            let again = timeout(Duration::from_millis(200), server.accept()).await;
+            assert!(again.is_err());
+            assert!(!following.account().unwrap().remote);
+            following.share_playback(true);
+            opens(&server).await;
+        };
+        tokio::select! {
+            () = following.listen() => unreachable!(),
             () = serving => {}
         }
     }

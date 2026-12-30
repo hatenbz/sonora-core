@@ -1035,6 +1035,40 @@ async fn nothing_of_the_other_devices_stays_after_a_sign_out() {
     assert_eq!(phone.name(), "");
 }
 
+#[tokio::test]
+async fn a_phone_without_sonora_remote_plays_by_itself() {
+    let mut phone = Phone::playing(&["a", "b"], 0).await;
+    phone.stage.take_part(false);
+    assert!(phone.told().is_none() && phone.idle());
+    assert!(phone.stage.devices().is_empty());
+    phone.rig.album(&["c"], 0).reaches(30);
+    phone.settle().await;
+    assert!(phone.rig.deck.wants_play);
+    assert!(phone.told().is_none() && phone.idle());
+    assert_eq!(phone.sent(), []);
+
+    // it plays on as the listener switches that back on, so the others pause
+    phone.stage.take_part(true);
+    assert_eq!(phone.told().unwrap().state.track.as_ref().unwrap().id, "c");
+    phone.stage.opened();
+    assert_eq!(phone.sent(), [Errand::Take]);
+}
+
+#[tokio::test]
+async fn a_phone_that_rests_shows_the_others_once_sonora_remote_is_back_on() {
+    let mut phone = Phone::new().await;
+    phone.stage.found(plays(&["u"], 0, true));
+    phone.stage.take_part(false);
+    phone.settle().await;
+    assert_eq!(phone.name(), "");
+    phone.stage.take_part(true);
+    phone.stage.opened();
+    phone.stage.connected(vec![desk()]);
+    phone.stage.found(plays(&["u"], 0, true));
+    assert_eq!(phone.name(), "u");
+    assert_eq!(phone.sent(), []);
+}
+
 /// A start another app sends, as [`hand_over`] writes it.
 pub(super) fn start(state: Snapshot) -> Asked {
     let start = Play {

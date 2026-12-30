@@ -362,6 +362,7 @@ impl Sonora {
         let following = Arc::new(sonora_account::Following::open(
             history.clone(),
             outbox.clone(),
+            accounts.settings.remote(),
         ));
         let (syncing, telling) = (following.clone(), following.clone());
         runtime.spawn(async move {

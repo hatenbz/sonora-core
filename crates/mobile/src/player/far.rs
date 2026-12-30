@@ -191,6 +191,8 @@ struct State {
     volume: Option<Held<u8>>,
     shuffle: Option<Held<Shuffle>>,
     repeat: Option<Held<music::connect::Repeat>>,
+    /// Whether Sonora Remote is off, so the player here is no concern of the other devices.
+    apart: bool,
     /// Whether playback is here. The other devices pause for it, and are told of the player here.
     held: bool,
     /// When the others were told so.
@@ -632,7 +634,28 @@ impl Stage {
         }
     }
 
-    /// Forgets every other device, since nobody is signed in any more.
+    /// Takes in whether Sonora Remote is on. Without it the phone plays by itself, and the others neither hear
+    /// of that nor pause for it. A phone that plays as it comes back takes playback with the next connection.
+    pub fn take_part(&self, on: bool) {
+        let mut state = self.state();
+        if state.apart != on {
+            return;
+        }
+        state.apart = !on;
+        if on {
+            state.held = self.own_wants_play();
+            self.introduce(&state);
+            self.pass_on(&state);
+            return;
+        }
+        if state.held {
+            self.release(&mut state);
+        }
+        drop(state);
+        self.forget();
+    }
+
+    /// Forgets every other device, since nobody is signed in any more or Sonora Remote is off.
     pub fn forget(&self) {
         let mut state = self.state();
         state.companions.clear();
@@ -1620,7 +1643,7 @@ impl Listener for Stage {
         if playback.track.is_some() {
             state.starting = None;
         }
-        let claims = plays && !state.held && !state.leaving;
+        let claims = plays && !state.held && !state.leaving && !state.apart;
         let over = playback.track.is_none() && playback.status == Status::Idle;
         let over = over && state.held && state.starting.is_none();
         if claims {
