@@ -70,6 +70,8 @@ struct Values {
     scrobbling: Scrobbling,
     #[serde(deserialize_with = "lenient")]
     sessions: Sessions,
+    #[serde(deserialize_with = "lenient")]
+    remote: Remote,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -283,6 +285,19 @@ impl Default for Sessions {
             official: true,
             server: String::new(),
         }
+    }
+}
+
+/// Sonora Remote, which shares one playback between the devices of a Sonora account.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Remote {
+    on: bool,
+}
+
+impl Default for Remote {
+    fn default() -> Self {
+        Self { on: true }
     }
 }
 
@@ -527,6 +542,15 @@ impl Settings {
 
     pub fn set_session_server(&self, address: String) {
         self.change(|values| values.sessions.server = address);
+    }
+
+    /// Whether the phone takes part in Sonora Remote.
+    pub fn remote(&self) -> bool {
+        self.read(|values| values.remote.on)
+    }
+
+    pub fn set_remote(&self, on: bool) {
+        self.change(|values| values.remote.on = on);
     }
 
     /// How much of a song has to play before the play is scrobbled.
