@@ -1106,17 +1106,6 @@ impl TidalClient {
         standing.followers.filter(|count| *count > 0)
     }
 
-    /// Up to `SUGGESTIONS` artists Tidal lists as similar.
-    async fn similar_artists(&self, artist_id: &str) -> Result<Vec<SavedArtist>> {
-        let page = self
-            .get(
-                &format!("/artists/{}/similar", escape::component(artist_id)),
-                &[("limit", &SUGGESTIONS.to_string())],
-            )
-            .await?;
-        Ok(wire::artist_list(&page))
-    }
-
     /// One kind of search result. `types` is what Tidal is asked for, and `key` the list in its
     /// answer that holds them. An answer without that list is no results.
     async fn search_kind(&self, query: &str, types: &str, key: &str) -> Result<Value> {
@@ -1227,6 +1216,7 @@ impl TidalClient {
                 track_count: 0,
                 modified_at: None,
                 read_only: false,
+                smart: false,
             });
         playlist.track_count = u32::try_from(tracks.len()).unwrap_or(u32::MAX);
         if playlist.cover.is_none() {
@@ -1450,6 +1440,17 @@ impl MusicApi for TidalClient {
             top_tracks: top.map(|page| wire::track_list(&page)).unwrap_or_default(),
             albums: music::newest_first(wire::distinct(albums.unwrap_or_default())),
         })
+    }
+
+    /// Up to `SUGGESTIONS` artists Tidal lists as similar.
+    async fn similar_artists(&self, artist_id: &str) -> Result<Vec<SavedArtist>> {
+        let page = self
+            .get(
+                &format!("/artists/{}/similar", escape::component(artist_id)),
+                &[("limit", &SUGGESTIONS.to_string())],
+            )
+            .await?;
+        Ok(wire::artist_list(&page))
     }
 
     /// The releases the overview leaves out, which are the EPs and singles beside the albums

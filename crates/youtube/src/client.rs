@@ -13,9 +13,11 @@ use music::features::{
 };
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistCatalogue, ArtistProfile, Comment,
-    Contributor, Feed, Genre, GenreDetail, HomeFeed, ItemId, MediaKind, MusicApi, Pages, Playlist,
-    PlaylistDetail, RadioSeed, SavedArtist, SkipSegment, Track, TrackId, UserProfile, escape,
+    Contributor, Feed, Found, Genre, GenreDetail, HomeFeed, ItemId, MediaKind, MusicApi, Pages,
+    Playlist, PlaylistDetail, RadioSeed, SavedArtist, SearchPart, SkipSegment, Track, TrackId,
+    UserProfile, escape,
 };
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use ytmusic::YtMusic;
 use ytmusic::dedup;
@@ -62,6 +64,7 @@ pub struct YouTubeClient {
     sponsorblock: SponsorBlock,
     /// The releases read last while listing the songs of an artist.
     releases: Mutex<ReadReleases>,
+    refusal: search::Refusal,
 }
 
 /// What YouTube has of an artist's songs.
@@ -108,6 +111,7 @@ impl YouTubeClient {
             remote: None,
             sponsorblock: SponsorBlock::default(),
             releases: Mutex::new(ReadReleases::of("")),
+            refusal: search::Refusal::default(),
         }
     }
 
@@ -142,7 +146,8 @@ impl YouTubeClient {
     }
 
     /// Fills in the length of every track that came without one, as the cards of a shelf do. The
-    /// queue endpoint answers for all of them at once, and a track it leaves out stays without.
+    /// queue endpoint answers for all of them at once, and a track it leaves out stays without. It
+    /// also names the artists of a track listed without any, as a suggested video is.
     pub(crate) async fn hydrate_durations(&self, tracks: &mut [ytmusic::Track]) {
         let bare: Vec<&str> = tracks
             .iter()
@@ -167,18 +172,50 @@ impl YouTubeClient {
                 return;
             }
         };
-        let lengths: HashMap<String, Duration> =
+        let listed: HashMap<String, ytmusic::Track> =
             ytmusic::parse::find_renderers(&queue, "playlistPanelVideoRenderer")
                 .into_iter()
                 .filter_map(ytmusic::parse::panel_track)
-                .filter_map(|track| Some((track.video_id?, track.duration?)))
+                .filter_map(|track| Some((track.video_id.clone()?, track)))
                 .collect();
         for track in tracks.iter_mut().filter(|track| track.duration.is_none()) {
-            track.duration = track
-                .video_id
-                .as_ref()
-                .and_then(|id| lengths.get(id).copied());
+            let Some(queued) = track.video_id.as_ref().and_then(|id| listed.get(id)) else {
+                continue;
+            };
+            track.duration = queued.duration;
+            if track.artists.is_empty() {
+                track.artists = queued.artists.clone();
+            }
         }
+    }
+
+    /// The four searches with their rows in the order of a fifth, unfiltered one, which knows
+    /// whether a name means the artist or a song. Nothing is sent for a while after Google refused
+    /// a search, and every kind fails as refused.
+    async fn searched(&self, query: &str, preview: mpsc::Sender<SearchPart>) -> Found {
+        if self.refusal.stands() {
+            return Found::failed(ytmusic::NetworkBlocked.into());
+        }
+        let kinds = Found::streamed(
+            self.search(query),
+            self.search_albums(query),
+            self.search_playlists(query),
+            self.search_artists(query),
+            &preview,
+        );
+        let (mut found, order) = tokio::join!(kinds, search::order(&self.api, query));
+        if refused(&found) {
+            self.refusal.note();
+        }
+        found.mixed = order.map(|order| search::placed(&found, &order));
+        found
+    }
+
+    /// The rows YouTube Music suggests for `query`, the songs with their lengths.
+    async fn suggested(&self, query: &str) -> Result<search::Suggested> {
+        let mut suggested = search::suggestions(&self.api, query).await?;
+        self.hydrate_durations(&mut suggested.tracks).await;
+        Ok(suggested)
     }
 
     /// Puts the songs in the place of the music videos on an album. One request for the audio of the
@@ -585,7 +622,7 @@ impl MusicApi for YouTubeClient {
         let mut track = wire::track(source);
         track.cover = details
             .get("thumbnail")
-            .and_then(|thumbnail| wire::cover(&collect_thumbnails(thumbnail)))
+            .and_then(|thumbnail| wire::video_cover(&collect_thumbnails(thumbnail)))
             .map(Into::into);
         Ok(track)
     }
@@ -796,6 +833,51 @@ impl MusicApi for YouTubeClient {
             .into_iter()
             .map(|playlist| wire::playlist(playlist, false, false))
             .collect())
+    }
+
+    async fn search_all(&self, query: &str) -> Found {
+        // nobody listens for the kinds as they land
+        let (preview, _) = mpsc::channel(1);
+        self.search_with_preview(query, preview).await
+    }
+
+    /// The few rows YouTube suggests stand in for the kinds Google refused to search for.
+    async fn search_with_preview(&self, query: &str, preview: mpsc::Sender<SearchPart>) -> Found {
+        let mut found = self.searched(query, preview).await;
+        if !refused(&found) {
+            return found;
+        }
+        let suggested = match self.suggested(query).await {
+            Ok(suggested) if !suggested.is_empty() => suggested.found(),
+            Ok(_) => return found,
+            Err(error) => {
+                log::warn!("youtube: {error:#}");
+                return found;
+            }
+        };
+        if found.is_failed() {
+            return suggested;
+        }
+        found.tracks = found.tracks.or(suggested.tracks);
+        found.albums = found.albums.or(suggested.albums);
+        found.playlists = found.playlists.or(suggested.playlists);
+        found.artists = found.artists.or(suggested.artists);
+        // the rows that stand in have no place in the order of the search
+        found.mixed = None;
+        found
+    }
+
+    /// One request for the rows YouTube Music itself suggests, since a search per kind at every
+    /// pause in the typing gets the network refused. Only a query without any is searched for.
+    async fn suggest(&self, query: &str, preview: mpsc::Sender<SearchPart>) -> Found {
+        match self.suggested(query).await {
+            Ok(suggested) if !suggested.is_empty() => suggested.found(),
+            Ok(_) => self.searched(query, preview).await,
+            Err(error) => {
+                log::warn!("youtube: {error:#}");
+                self.searched(query, preview).await
+            }
+        }
     }
 
     async fn home(&self) -> Result<HomeFeed> {
@@ -1030,6 +1112,19 @@ impl PlaylistVisibility for YouTubeClient {
 /// Whether Google refuses every request from this network for a while.
 fn is_block(error: &anyhow::Error) -> bool {
     error.is::<ytmusic::NetworkBlocked>()
+}
+
+/// Whether Google refused the search of any kind.
+fn refused(found: &Found) -> bool {
+    [
+        found.tracks.as_ref().err(),
+        found.albums.as_ref().err(),
+        found.playlists.as_ref().err(),
+        found.artists.as_ref().err(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(is_block)
 }
 
 /// Turns `seen` into `wanted` as YouTube `ACTION_MOVE_VIDEO_BEFORE` actions after confirming
