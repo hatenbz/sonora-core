@@ -27,37 +27,66 @@ pub async fn as_music(linked: Linked, features: &Features) -> Result<Linked> {
     })
 }
 
-/// Finds `song` on `provider`, whose signed-in account `api` and `features` belong to. sono.rs names
-/// the song's page on a public service. The provider's own catalog is searched when sono.rs does not
-/// know the song there or does not answer, and on a server of the listener's own.
+/// Finds `song` on `provider`, whose signed-in account `api` and `features` belong to, on the album
+/// it is played from when the provider has that. sono.rs names one page of the song on a public
+/// service, whichever album that page is on. The provider's own catalog is searched when the page is on
+/// another album, when sono.rs does not know the song there or does not answer, and on a server of the
+/// listener's own.
 pub async fn song_on(
     song: &SongRef,
     provider: &dyn MusicProvider,
     api: &dyn MusicApi,
     features: &Features,
 ) -> Result<Option<Track>> {
-    if features.has::<PublicService>() {
-        match listed(song, provider).await {
-            Ok(Some(id)) => {
-                let read = match features.get::<dyn SongPages>() {
-                    Some(pages) => pages.song_track(&id).await,
-                    None => api.track(&id).await,
-                };
-                match read {
-                    Ok(track) => return Ok(Some(track)),
-                    Err(error) => log::debug!("links: cannot read song {id}: {error:#}"),
-                }
-            }
-            Ok(None) => {}
-            Err(error) => log::debug!("links: sono.rs cannot name a song: {error:#}"),
-        }
+    let named = match features.has::<PublicService>() {
+        true => page_track(song, provider, api, features).await,
+        false => None,
+    };
+    if let Some(track) = &named
+        && matching::on_release(song, track)
+    {
+        return Ok(named);
     }
     let isrc = features.get::<dyn IsrcLookup>();
     let here = Here {
         api,
         isrc: isrc.as_deref(),
     };
-    Ok(matching::find(song, here).await?.map(|hit| hit.track))
+    let found = matching::find_release(song, here).await;
+    let Some(named) = named else {
+        return Ok(found?.map(|hit| hit.track));
+    };
+    Ok(Some(match found {
+        Ok(Some(hit)) if matching::on_release(song, &hit.track) => hit.track,
+        Ok(_) => named,
+        Err(error) => {
+            log::debug!("links: cannot look for the album of a song: {error:#}");
+            named
+        }
+    }))
+}
+
+/// The track on the page sono.rs names for `song` on `provider`, or `None` when there is no page or it
+/// cannot be read.
+async fn page_track(
+    song: &SongRef,
+    provider: &dyn MusicProvider,
+    api: &dyn MusicApi,
+    features: &Features,
+) -> Option<Track> {
+    let id = match listed(song, provider).await {
+        Ok(id) => id?,
+        Err(error) => {
+            log::debug!("links: sono.rs cannot name a song: {error:#}");
+            return None;
+        }
+    };
+    let read = match features.get::<dyn SongPages>() {
+        Some(pages) => pages.song_track(&id).await,
+        None => api.track(&id).await,
+    };
+    read.inspect_err(|error| log::debug!("links: cannot read song {id}: {error:#}"))
+        .ok()
 }
 
 /// The id of `song` on `provider`, read from the page sono.rs names. A page that names the song only

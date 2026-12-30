@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use apple::AppleProvider;
 use deezer::DeezerProvider;
+use logic::links::song_on;
 use logic::matching::{self, Here};
 use music::features::IsrcLookup;
 use music::{Isrc, MusicProvider, ProviderSession, SongRef, Track};
@@ -77,6 +78,42 @@ async fn youtube_finds_songs_by_name() -> Result<()> {
             signed.name,
             described(&found)
         );
+    }
+    Ok(())
+}
+
+/// The recording is on several albums under one ISRC, and sono.rs names the page of only one of them.
+#[tokio::test]
+#[ignore = "searches the catalogue through the stored Tidal session"]
+async fn tidal_opens_a_song_on_the_album_it_is_played_from() -> Result<()> {
+    let provider = TidalProvider::new();
+    let ProviderSession { api, features, .. } = sign_in(&provider).await?.session;
+    let belong = ("Linkin Park", "Somewhere I Belong", 214);
+    let known = Isrc::read("USWB11201329");
+    let played = [
+        (belong, "Meteora 20th Anniversary Edition", known.clone()),
+        (belong, "Papercuts", known),
+        // a scrobbler often leaves the ISRC out
+        (belong, "Meteora 20th Anniversary Edition", None),
+        (
+            ("Europe", "The Final Countdown", 310),
+            "The Final Countdown (Expanded Edition)",
+            None,
+        ),
+    ];
+    for ((artist, title, seconds), album, isrc) in played {
+        let song = SongRef {
+            duration: Duration::from_secs(seconds),
+            isrc,
+            ..typed(artist, title, album)
+        };
+        let found = song_on(&song, &provider, api.as_ref(), &features)
+            .await?
+            .with_context(|| format!("Tidal has no song of {album}"))?;
+        println!("{album}: {}", described(&found));
+        if !found.album.contains(album) {
+            bail!("the song of {album} opens {}", found.album);
+        }
     }
     Ok(())
 }
