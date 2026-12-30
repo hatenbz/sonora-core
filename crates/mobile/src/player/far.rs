@@ -31,6 +31,7 @@ use super::{
 };
 use crate::connect::{PlaybackDevice, PlaybackDeviceKind};
 use crate::session::Accounts;
+use crate::settings::source_title;
 
 /// How long playback may take to arrive at another device, and how long an errand is worth carrying out.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
@@ -84,6 +85,8 @@ pub struct AwayDevice {
     pub kind: PlaybackDeviceKind,
     /// In percent, where the device lets others change it.
     pub volume: Option<u8>,
+    /// The source its lyrics are from, as [`Lyrics::source`](crate::Lyrics::source) names it, once it shows some.
+    pub lyrics: Option<String>,
 }
 
 /// Something the account is to do for the player, and when it was asked for.
@@ -1077,11 +1080,16 @@ impl Stage {
         let volume = state.told.as_ref().and_then(|(_, volume)| *volume);
         let held = state.volume.as_ref();
         let held = held.filter(|held| held.holds(&there.device.id));
+        // what it told is of the song it told of, which may not be the one a tap already shows
+        let told = state.told.as_ref().map(|(there, _)| there);
+        let told = told.filter(|told| told.state.track.as_ref().is_some_and(|of| of.id == row.id));
+        let lyrics = told.and_then(|told| told.lyrics.as_deref());
         playback.away = Some(AwayDevice {
             id: companion.id,
             name: companion.device.name.clone(),
             kind: PlaybackDevice::from(&companion.device).kind,
             volume: held.map(|held| held.value).or(volume),
+            lyrics: lyrics.map(|source| source_title(source).to_owned()),
         });
         let listed = |rows: &[QueuedTrack]| -> Vec<Queued> {
             let songs = rows.iter().enumerate();
@@ -1686,6 +1694,16 @@ impl Handle {
     pub fn sounds_at(&self, percent: u8) {
         let before = self.shown().volume.replace(percent);
         if before != Some(percent) {
+            // any command has the player tell the account what changed
+            self.send_own(Command::Quiet);
+        }
+    }
+
+    /// Takes in which source the lyrics on show are from, for the other devices to show the same.
+    pub fn shows_lyrics(&self, slug: String, track: String, source: Option<String>) {
+        let lyrics = source.map(|source| (slug, track, source));
+        let before = std::mem::replace(&mut self.shown().lyrics, lyrics.clone());
+        if before != lyrics {
             // any command has the player tell the account what changed
             self.send_own(Command::Quiet);
         }

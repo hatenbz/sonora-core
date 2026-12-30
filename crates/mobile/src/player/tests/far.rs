@@ -93,7 +93,7 @@ fn told_by(id: i64, login: Option<Login>, state: Snapshot) -> Option<Elsewhere> 
         shuffle: state.shuffle.is_some_and(Shuffle::shuffles),
         repeat: repeat_there(state.repeat.unwrap_or_default()),
         volume: Some(50),
-        details: details(login, &Arc::new(state)),
+        details: details(login, None, &Arc::new(state)),
     }))
 }
 
@@ -306,6 +306,44 @@ async fn the_phone_tells_its_whole_player() {
     phone.rig.send(Command::Pause);
     let there = phone.told().unwrap();
     assert!(!there.state.playing && !phone.idle());
+}
+
+#[tokio::test]
+async fn the_source_of_the_lyrics_goes_with_the_song_they_are_of() {
+    let mut phone = Phone::playing(&["a", "b"], 0).await;
+    let shows = |phone: &Phone, track: &str| {
+        let handle = &phone.handle;
+        handle.shows_lyrics("one".into(), track.into(), Some("LrcLib".into()));
+    };
+    phone.settle().await;
+    assert_eq!(phone.told().unwrap().lyrics, None);
+    shows(&phone, "a");
+    phone.settle().await;
+    assert_eq!(phone.told().unwrap().lyrics.as_deref(), Some("LrcLib"));
+    phone.rig.send(Command::Next);
+    phone.settle().await;
+    assert_eq!(phone.told().unwrap().lyrics, None);
+}
+
+#[tokio::test]
+async fn the_source_of_the_lyrics_there_is_known_here() {
+    let phone = Phone::new().await;
+    let tells = |lyrics: Option<&str>| {
+        let state = Arc::new(queue(&["u", "y"], 0, true));
+        plays(&["u", "y"], 0, true).map(|told| Elsewhere {
+            details: details(Some(login()), lyrics.map(str::to_owned), &state),
+            ..told
+        })
+    };
+    let source = || phone.handle.playback().away.unwrap().lyrics;
+    phone.stage.found(tells(None));
+    assert_eq!(source(), None);
+    phone.stage.found(tells(Some("Apple Music")));
+    assert_eq!(source().as_deref(), Some("lrc.red"));
+    // the next song is shown before anything is known of its lyrics there
+    phone.handle.tap(Command::Next);
+    assert_eq!(phone.name(), "y");
+    assert_eq!(source(), None);
 }
 
 #[tokio::test]

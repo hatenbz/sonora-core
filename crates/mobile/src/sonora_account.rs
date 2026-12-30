@@ -16,6 +16,7 @@ use crate::history::History;
 use crate::library::Libraries;
 use crate::player::far::{DeviceRow, Errand, Outbox, PATIENCE, Sent};
 use crate::player::{Command, Playback};
+use crate::settings::source_name;
 use crate::{CoreError, Sonora};
 
 /// How long a change waits for the ones that follow it, so a run of them goes out at once.
@@ -867,6 +868,13 @@ impl Sonora {
     /// Says how loud the phone plays, in percent, whenever that changed.
     pub fn tell_volume(&self, percent: u8) {
         self.player.sounds_at(percent.min(100));
+    }
+
+    /// Says which source the lyrics on show for a song are from, as [`Lyrics::source`](crate::Lyrics::source) names it, or that
+    /// none are shown. Other devices show the lyrics of the same source while the song plays here.
+    pub fn tell_lyrics(&self, provider: String, track_id: String, source: Option<String>) {
+        let source = source.map(|title| source_name(&title).to_owned());
+        self.player.shows_lyrics(provider, track_id, source);
     }
 
     /// Sets the volume of the device that has playback, in percent.

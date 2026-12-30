@@ -43,6 +43,7 @@ pub(super) struct Word {
     revision: u64,
     status: Status,
     volume: Option<u8>,
+    lyrics: Option<String>,
 }
 
 /// The player of another device, to go on here.
@@ -152,9 +153,11 @@ impl Deck {
             Some(_) => None,
             None => self.told_volume(),
         };
+        let lyrics = self.told_lyrics();
         let known = self.word.as_ref().is_some_and(|word| {
             word.status == self.status
                 && word.volume == volume
+                && word.lyrics == lyrics
                 && (&word.line.slug, word.line.began) == (&line.slug, line.began)
                 && line.state.change(&word.line.state).is_none()
         });
@@ -162,12 +165,13 @@ impl Deck {
             return;
         }
         self.note_line(Some(line.clone()));
-        let now = self.account_word(&line, volume);
+        let now = self.account_word(&line, volume, lyrics.clone());
         self.word = Some(Word {
             line,
             revision: self.order.revision(),
             status: self.status,
             volume,
+            lyrics,
         });
         (self.teller)(now);
     }
@@ -180,6 +184,15 @@ impl Deck {
     fn told_volume(&self) -> Option<u8> {
         let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         shown.volume
+    }
+
+    /// The source of the lyrics on show, unless they are of another song.
+    fn told_lyrics(&self) -> Option<String> {
+        let slug = self.playing_slug()?;
+        let track = self.order.current()?.provider_id()?;
+        let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        let (of, id, source) = shown.lyrics.as_ref()?;
+        (*of == slug && id == track).then(|| source.clone())
     }
 
     /// What plays or waits here, or nothing when no provider has it.
@@ -210,7 +223,7 @@ impl Deck {
         })
     }
 
-    fn account_word(&self, line: &Line, volume: Option<u8>) -> Now {
+    fn account_word(&self, line: &Line, volume: Option<u8>, lyrics: Option<String>) -> Now {
         let state = &line.state;
         let songs = self.order.upcoming().zip(self.order.upcoming_uids());
         let next = songs.filter(|(track, uid)| {
@@ -230,7 +243,7 @@ impl Deck {
             shuffle: self.order.shuffle(),
             repeat: sonora::repeat_there(self.order.repeat()),
             volume,
-            details: login.and_then(|login| sonora::details(Some(login), state)),
+            details: login.and_then(|login| sonora::details(Some(login), lyrics, state)),
         });
         match state.playing {
             true => Now::Playing(playing),

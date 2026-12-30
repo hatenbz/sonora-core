@@ -510,6 +510,8 @@ struct Shown {
     foreseen: Option<foresight::Foreseen>,
     /// How loud the phone plays, in percent, once the app said so.
     volume: Option<u8>,
+    /// The source of the lyrics on show, with the song they are of as its account and id.
+    lyrics: Option<(String, String, String)>,
     /// What can move to another device, which is nothing for music that only plays here.
     line: Option<handed::Line>,
 }
