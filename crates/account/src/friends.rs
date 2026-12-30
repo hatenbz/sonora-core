@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result};
 use music::answer::Bounded as _;
 use reqwest::{Method, Url};
 use serde::de::DeserializeOwned;
-use wire::{Asked, Befriended, Friends, Invitation, Past, Profile, Ranked, Stats};
+use wire::{Asked, Befriended, Friends, Invitation, Past, Person, Profile, Ranked, Stats};
 
 use crate::{Member, signed};
 
@@ -90,6 +90,12 @@ pub async fn friends(member: &Member) -> Result<Friends> {
         .json_within()
         .await
         .context("cannot read the friends")
+}
+
+/// Public profiles whose name begins with `text`, a few at most. Whoever the listener asked already is
+/// left out.
+pub async fn suggest(member: &Member, text: &str) -> Result<Vec<Person>> {
+    read(member, "/api/people", &[("q", text)]).await
 }
 
 /// Asks the listener called `name` to be a friend, or accepts what they asked.
