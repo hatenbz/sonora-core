@@ -509,8 +509,11 @@ impl Deck {
                     },
                 }
             }
-            // a start comes with the account it is for, and the app sets the volume of the phone
-            Asked::Start { .. } | Asked::Volume { .. } | Asked::Unknown => return None,
+            // a start comes with the account it is for, the app sets the volume of the phone, and a
+            // session is asked for in terms of its own
+            Asked::Start { .. } | Asked::Volume { .. } | Asked::Session { .. } | Asked::Unknown => {
+                return None;
+            }
         })
     }
 

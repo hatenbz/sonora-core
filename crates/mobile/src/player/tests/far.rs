@@ -13,11 +13,11 @@ use super::*;
 use crate::player::far::{DeviceNote, DeviceRow, Errand, Outbox, Sent, Stage};
 
 const PHONE: i64 = 1;
-const DESK: i64 = 7;
+pub(super) const DESK: i64 = 7;
 const TABLET: i64 = 8;
 
 /// What `told` is once it went through the account.
-fn passed<T: Serialize, U: DeserializeOwned>(told: &T) -> U {
+pub(super) fn passed<T: Serialize, U: DeserializeOwned>(told: &T) -> U {
     serde_json::from_str(&serde_json::to_string(told).unwrap()).unwrap()
 }
 
@@ -26,7 +26,7 @@ pub(super) fn wired(id: &str) -> Song {
 }
 
 /// The account of the phone with the service `one`, as the desktop knows it.
-fn login() -> Login {
+pub(super) fn login() -> Login {
     Login::new("one", "one", None, None)
 }
 
@@ -38,11 +38,12 @@ fn row(id: &str) -> QueuedTrack {
 }
 
 /// Another app that is signed in to `logins`.
-fn device(id: i64, name: &str, logins: Vec<Login>, idle: bool) -> Device {
+pub(super) fn device(id: i64, name: &str, logins: Vec<Login>, idle: bool) -> Device {
     let about = About {
         logins,
-        listed: Vec::new(),
         idle,
+        sessions: true,
+        ..About::default()
     };
     Device {
         id,
@@ -97,7 +98,7 @@ fn told_by(id: i64, login: Option<Login>, state: Snapshot) -> Option<Elsewhere> 
     }))
 }
 
-fn plays(ids: &[&str], index: usize, playing: bool) -> Option<Elsewhere> {
+pub(super) fn plays(ids: &[&str], index: usize, playing: bool) -> Option<Elsewhere> {
     told_by(DESK, Some(login()), queue(ids, index, playing))
 }
 
@@ -115,7 +116,7 @@ pub(super) struct Phone {
     pub rig: Rig,
     pub handle: Handle,
     pub stage: Arc<Stage>,
-    outbox: Arc<Outbox>,
+    pub outbox: Arc<Outbox>,
     sent: UnboundedReceiver<Sent>,
 }
 
@@ -129,9 +130,10 @@ impl Phone {
         rig.deck.accounts.restore("one").await.unwrap();
         let (outbox, sent) = Outbox::new();
         let stage = rig.stage(outbox.clone());
-        let teller = stage.clone();
+        let (teller, usher) = (stage.clone(), stage.clone());
         rig.deck.listener = stage.clone();
         rig.deck.teller = Arc::new(move |now| teller.plays(now));
+        rig.deck.seats = Arc::new(move |news| usher.seated(news));
         let handle = Handle {
             stage: stage.clone(),
             ..rig.handle()
@@ -166,14 +168,14 @@ impl Phone {
     }
 
     /// What the phone asked of the account since.
-    fn sent(&mut self) -> Vec<Errand> {
+    pub fn sent(&mut self) -> Vec<Errand> {
         std::iter::from_fn(|| self.sent.try_recv().ok())
             .map(|(_, errand)| errand)
             .collect()
     }
 
     /// The one order the phone sent since, as the device it is for reads it.
-    fn order(&mut self) -> (i64, Asked) {
+    pub fn order(&mut self) -> (i64, Asked) {
         let sent = self.sent();
         let [Errand::Order(to, order)] = sent.as_slice() else {
             panic!("not one order: {sent:?}");

@@ -5,5 +5,6 @@ pub mod clock;
 pub mod link;
 pub mod matches;
 pub mod room;
+pub mod seat;
 pub mod server;
 pub mod wire;

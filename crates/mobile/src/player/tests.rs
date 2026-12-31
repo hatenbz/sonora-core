@@ -32,6 +32,7 @@ mod foresight;
 mod handed;
 mod listening;
 mod passing;
+mod place;
 mod reports;
 mod sleep;
 
@@ -486,6 +487,7 @@ impl Rig {
             Outward {
                 listener: told.clone(),
                 teller: Arc::new(|_| {}),
+                seats: Arc::new(|_| {}),
                 shown: Arc::default(),
                 commands,
             },

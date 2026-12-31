@@ -626,7 +626,7 @@ pub(crate) fn start(
         taps.clone(),
         accounts.clone(),
     );
-    let teller = stage.clone();
+    let (teller, usher) = (stage.clone(), stage.clone());
     let deck = Deck::new(
         accounts.clone(),
         stock.clone(),
@@ -636,6 +636,7 @@ pub(crate) fn start(
         Outward {
             listener: stage.clone(),
             teller: Arc::new(move |now| teller.plays(now)),
+            seats: Arc::new(move |news| usher.seated(news)),
             shown: shown.clone(),
             commands: commands.clone(),
         },
@@ -773,6 +774,7 @@ struct Deck {
     goes_on: Option<(TrackId, i64)>,
     listener: Arc<dyn Listener>,
     teller: Teller,
+    seats: SeatTeller,
     shown: Arc<Mutex<Shown>>,
     commands: UnboundedSender<Command>,
     order: Order<Origin>,
@@ -875,12 +877,15 @@ impl Written {
 
 /// Tells the listener's Sonora account what plays or waits here, or that nothing does.
 type Teller = Arc<dyn Fn(account::Now) + Send + Sync>;
+/// Tells the listener's other devices of the place here in a Sonora Session.
+type SeatTeller = Arc<dyn Fn(listening::Seating) + Send + Sync>;
 
 /// Where the deck tells what it did: the app, the Sonora account, what the app reads without asking, and its
 /// own task.
 struct Outward {
     listener: Arc<dyn Listener>,
     teller: Teller,
+    seats: SeatTeller,
     shown: Arc<Mutex<Shown>>,
     commands: UnboundedSender<Command>,
 }
@@ -897,6 +902,7 @@ impl Deck {
         let Outward {
             listener,
             teller,
+            seats,
             shown,
             commands,
         } = reach;
@@ -921,6 +927,7 @@ impl Deck {
             goes_on: None,
             listener,
             teller,
+            seats,
             shown,
             commands,
             order,
@@ -1012,6 +1019,7 @@ impl Deck {
             Outward {
                 listener: self.listener,
                 teller: self.teller,
+                seats: self.seats,
                 shown: self.shown,
                 commands: self.commands,
             },

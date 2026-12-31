@@ -17,7 +17,7 @@ struct Shared {
     opening: Value,
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     rooms::link::now()
 }
 
@@ -27,7 +27,7 @@ fn carried(id: &str, provider: &str) -> Value {
     track
 }
 
-fn state(id: &str, upcoming: &[&str], playing: bool, position: u64) -> Value {
+pub(super) fn state(id: &str, upcoming: &[&str], playing: bool, position: u64) -> Value {
     let upcoming: Vec<Value> = upcoming.iter().map(|id| carried(id, "one")).collect();
     json!({ "track": carried(id, "one"), "upcoming": upcoming, "playing": playing, "position": position, "at": now() })
 }
@@ -370,14 +370,13 @@ async fn the_end_of_a_session_leaves_the_music_alone() {
 #[tokio::test]
 async fn a_lost_connection_is_made_again_until_the_session_is_gone() {
     let mut shared = Shared::open(Rig::new(), false, &[], None).await;
-    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = format!("ws://{}", server.local_addr().unwrap());
-    shared
-        .rig
-        .deck
-        .accounts
-        .settings
-        .set_session_server(address);
+    // another server in the settings is for the next session
+    let settings = &shared.rig.deck.accounts.settings;
+    let address = settings.session_server();
+    settings.set_session_server("ws://127.0.0.1:9".into());
+    let address = rooms::server::socket(&address).unwrap();
+    let port = address.port().unwrap();
+    let server = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
     shared.socket.close(None).await.unwrap();
     let mut rig = shared.rig;
     rig.until(|command| {
@@ -403,6 +402,8 @@ async fn a_lost_connection_is_made_again_until_the_session_is_gone() {
         (again["type"].as_str(), again["code"].as_str()),
         (Some("join"), Some("123456"))
     );
+    assert_eq!(again["was"], "me");
+    assert_eq!(again["token"], shared.opening["token"]);
     let refusal = json!({ "type": "error", "reason": "not_found" });
     socket
         .send(Message::Text(refusal.to_string().into()))

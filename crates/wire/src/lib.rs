@@ -336,6 +336,33 @@ pub enum Order {
         uid: Option<String>,
     },
     Clear,
+    /// Has the device start or change the Sonora Session the listener is in.
+    Session {
+        ask: SessionAsk,
+        /// What the device answers to when it cannot do it. Every request has another one.
+        #[serde(default)]
+        id: String,
+    },
+    /// Something a newer app asks for.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What [`Order::Session`] asks for. The device that plays is in the session for all of the
+/// listener's devices.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "what", rename_all = "lowercase")]
+pub enum SessionAsk {
+    Start,
+    /// Joins the session `code` names, leaving the one it is in.
+    Join {
+        code: String,
+    },
+    Leave,
+    /// Removes `member` from the session the listener hosts.
+    Kick {
+        member: String,
+    },
     /// Something a newer app asks for.
     #[serde(other)]
     Unknown,

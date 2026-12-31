@@ -5,6 +5,7 @@ use std::time::Duration;
 use logic::origin::Provenance;
 use logic::queue::Order;
 use music::{Track, TrackId, TrackMeta, picture};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::wire::{Capability, Member};
 
@@ -57,7 +58,7 @@ pub enum Held {
 }
 
 /// The session the listener is in, as the server last described it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Room {
     pub code: String,
     /// The slug of the provider the session was started on.
@@ -65,6 +66,7 @@ pub struct Room {
     pub members: Vec<Member>,
     /// What the session asks of every member by now. A member joining on another provider adds
     /// [`Capability::CrossProvider`] to it, and nothing ever takes one away.
+    #[serde(serialize_with = "named", deserialize_with = "known")]
     pub needs: Vec<Capability>,
     /// The id the server knows this app by.
     pub you: String,
@@ -106,6 +108,14 @@ impl Room {
     pub fn is_you(&self, member: &Member) -> bool {
         member.id == self.you
     }
+}
+
+fn named<S: Serializer>(needs: &[Capability], out: S) -> Result<S::Ok, S::Error> {
+    out.collect_seq(needs.iter().map(|need| need.as_str()))
+}
+
+fn known<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Capability>, D::Error> {
+    Vec::deserialize(from).map(|needs: Vec<String>| asked_for(&needs))
 }
 
 /// The capabilities of `needs` this app knows. The server only lets this app into a session

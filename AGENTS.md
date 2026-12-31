@@ -46,7 +46,7 @@ Dependency direction is strict. Do not create a back edge:
 
 ```
 mobile → archive, rooms, providers, lyric-sources, scrobble, storage
-account → archive
+account → archive, rooms
 archive → logic, scrobble, storage, wire
 rooms → logic → lyrics → music → sound
 providers → engine → music, sound

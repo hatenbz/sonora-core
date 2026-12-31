@@ -7,6 +7,7 @@ pub mod connect;
 mod friends;
 mod live;
 mod now;
+pub mod place;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -34,7 +35,7 @@ pub use live::{News, follow, introduce, order, pass_orders, take};
 pub use now::{GAP, Now, Told, pass_on};
 pub use wire::{
     Amount, Artist, Asked, Bar, Device, Echo, Elsewhere, Friend, Friends, Heard, Invited,
-    MOST_NEXT, Order, Past, Person, Playing, Ranked, Repeat, Song, Spot, Stats,
+    MOST_NEXT, Order, Past, Person, Playing, Ranked, Repeat, SessionAsk, Song, Spot, Stats,
 };
 
 /// The official server.
