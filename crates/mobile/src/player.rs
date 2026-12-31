@@ -806,6 +806,10 @@ struct Deck {
     seeking: Option<Duration>,
     /// A seek asked for while another one was on its way.
     next_seek: Option<Duration>,
+    /// Whether the engine has yet to answer a pause.
+    pausing: bool,
+    /// Whether a seek came after that pause. The answer then names the place before the seek.
+    outrun: bool,
     /// Position reports that came in during a seek, which are about the place it left.
     stale_positions: u8,
     /// Counts loads, so one that was put off knows whether another one replaced it.
@@ -945,6 +949,8 @@ impl Deck {
             quiet_since: None,
             seeking: None,
             next_seek: None,
+            pausing: false,
+            outrun: false,
             stale_positions: 0,
             ticket: 0,
             blocked_until: None,
@@ -1851,6 +1857,7 @@ impl Deck {
         }
         self.tell();
         if let Some(engine) = &self.engine {
+            (self.pausing, self.outrun) = (true, false);
             engine.player.pause();
         }
     }
@@ -1918,6 +1925,7 @@ impl Deck {
             self.seeking = Some(position);
             self.stale_positions = 0;
         }
+        self.outrun = self.pausing;
         engine.player.seek(position);
     }
 
@@ -2235,6 +2243,7 @@ impl Deck {
             PlaybackEvent::Playing { at, .. } => {
                 let at = self.landed(at);
                 self.status = Status::Playing;
+                (self.pausing, self.outrun) = (false, false);
                 self.failures = 0;
                 self.throttles = 0;
                 self.hung = None;
@@ -2249,9 +2258,15 @@ impl Deck {
                 }
             }
             // The listener pressed play again before the pause was answered.
-            PlaybackEvent::Paused { .. } if self.wants_play => {}
+            PlaybackEvent::Paused { .. } if self.wants_play => self.pausing = false,
+            // The engine only moves once it sounds again, so it does not know of the last seek yet.
             PlaybackEvent::Paused { at, .. } => {
                 self.status = Status::Paused;
+                self.pausing = false;
+                let at = match std::mem::take(&mut self.outrun) {
+                    true => self.position,
+                    false => self.seeking.unwrap_or(at),
+                };
                 if !self.seek_landed() {
                     self.stand(at);
                 }

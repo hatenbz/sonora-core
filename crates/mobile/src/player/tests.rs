@@ -2117,6 +2117,30 @@ async fn a_seek_while_paused_holds_and_past_the_end_stops_there() {
 }
 
 #[tokio::test]
+async fn a_pause_answered_late_does_not_undo_a_seek() {
+    let paused = |at| PlaybackEvent::Paused {
+        id: Some("a".into()),
+        at: Duration::from_secs(at),
+    };
+    let seek = || Command::Seek(Duration::from_secs(90));
+    for commands in [[Command::Pause, seek()], [seek(), Command::Pause]] {
+        let mut rig = Rig::new();
+        rig.album(&["a"], 0).reaches(20);
+        for command in commands {
+            rig.send(command);
+        }
+        rig.event(paused(20));
+        assert_eq!(
+            (rig.deck.status, rig.deck.now()),
+            (Status::Paused, Duration::from_secs(90))
+        );
+        // one that comes by itself later is about where the song is
+        rig.event(paused(40));
+        assert_eq!(rig.deck.now(), Duration::from_secs(40));
+    }
+}
+
+#[tokio::test]
 async fn a_report_about_something_else_carries_the_position_of_that_moment() {
     let mut rig = Rig::new();
     rig.album(&["a", "b"], 0).reaches(30);
