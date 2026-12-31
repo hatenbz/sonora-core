@@ -8,7 +8,7 @@ use anyhow::Result;
 use reqwest::StatusCode;
 use serde::Deserialize;
 
-use crate::{Isrc, SongRef, tls};
+use crate::{Isrc, SongRef};
 
 const PAGE: &str = "https://sono.rs";
 const API: &str = "https://api.sono.rs";

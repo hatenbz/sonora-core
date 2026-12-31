@@ -20,7 +20,7 @@ use music::answer::Bounded as _;
 use music::cover::is_public;
 use music::{
     ArtistRef, Isrc, ItemId, SongRef, Track, TrackId, TrackMeta, UNKNOWN_ARTIST, credentials, link,
-    picture, tls,
+    picture,
 };
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -496,7 +496,7 @@ fn http() -> reqwest::Client {
 }
 
 fn client() -> reqwest::Client {
-    tls::preconfigure(reqwest::Client::builder())
+    tls::builder()
         .timeout(PATIENCE)
         // a code or the history sent on elsewhere would reach a server nobody signed in to
         .redirect(link::same_host())
