@@ -555,13 +555,9 @@ impl MusicApi for YouTubeClient {
     }
 
     async fn saved_tracks(&self) -> Result<Vec<Track>> {
-        Ok(self
-            .api
-            .liked_songs_resolved()
-            .await?
-            .into_iter()
-            .map(wire::listed_track)
-            .collect())
+        let liked = self.api.liked_songs().await?;
+        let songs = self.api.resolve_videos(liked.clone()).await;
+        Ok(favorites(liked, songs))
     }
 
     async fn set_track_saved(&self, track_id: &str, saved: bool) -> Result<()> {
@@ -1205,6 +1201,36 @@ pub(crate) fn name_owned_playlist(playlist: &mut Playlist, account: &Contributor
     }
 }
 
+/// The favorites the entries of Liked Music stand for, each song once. `songs` holds what each of
+/// `liked` resolved to. A song keeps the ids of the videos it was liked as, so those show as liked
+/// too.
+fn favorites(liked: Vec<ytmusic::Track>, songs: Vec<ytmusic::Track>) -> Vec<Track> {
+    let mut videos: HashMap<String, Vec<TrackId>> = HashMap::new();
+    if liked.len() == songs.len() {
+        for (entry, song) in liked.into_iter().zip(&songs) {
+            if entry.video_id != song.video_id
+                && let (Some(video), Some(song)) = (entry.video_id, song.video_id.clone())
+            {
+                videos
+                    .entry(song)
+                    .or_default()
+                    .push(TrackId::Provider(video));
+            }
+        }
+    }
+    dedup::collapse(songs)
+        .into_iter()
+        .map(|song| {
+            let aliases = song.video_id.as_ref().and_then(|id| videos.remove(id));
+            let mut track = wire::listed_track(song);
+            if let Some(aliases) = aliases {
+                track.meta.edit(|meta| meta.aliases = aliases);
+            }
+            track
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -1239,6 +1265,33 @@ mod tests {
             name: "Zefanya".into(),
             avatar: None,
         }
+    }
+
+    /// An entry of Liked Music, or the song one resolved to.
+    fn entry(id: &str, kind: ytmusic::TrackKind) -> ytmusic::Track {
+        ytmusic::Track {
+            video_id: Some(id.into()),
+            title: format!("title of {}", id.trim_start_matches("video-")),
+            kind,
+            available: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_liked_video_is_listed_as_its_song_and_keeps_its_own_id() {
+        use ytmusic::TrackKind::{Song, Video};
+
+        let liked = vec![entry("video-a", Video), entry("b", Song)];
+        let songs = vec![entry("a", Song), entry("b", Song)];
+        let tracks = favorites(liked, songs);
+
+        let [a, b] = tracks.as_slice() else {
+            panic!("both songs are listed");
+        };
+        let video = TrackId::Provider("video-a".into());
+        assert!(a.has_id("a") && a.goes_by(&video));
+        assert!(b.has_id("b") && b.meta.is_empty());
     }
 
     fn read(tile: &Value) -> Playlist {
