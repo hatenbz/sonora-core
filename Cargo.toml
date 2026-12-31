@@ -34,6 +34,7 @@ spotify = { path = "crates/spotify" }
 storage = { path = "crates/storage" }
 subsonic = { path = "crates/subsonic" }
 tidal = { path = "crates/tidal" }
+tls = { path = "crates/tls" }
 widevine = { path = "crates/widevine" }
 youtube = { path = "crates/youtube" }
 
@@ -156,6 +157,7 @@ smallvec = { version = "1.16", features = ["union"] }
 sys-locale = "0.3"
 # `id3v2` lets the probe skip an ID3v2 tag, so an MP3 whose cover art outgrows the 1 MiB
 # probe window still opens.
+ape-decoder = "0.3.2"
 symphonia = { version = "0.6.1", default-features = false, features = [
     "aac",
     "id3v2",
@@ -168,7 +170,7 @@ symphonia-adapter-libopus = "0.3"
 tempfile = "3.27"
 unicode-normalization = "0.1"
 spotiffi = { git = "https://github.com/sonorahq/spotiffi", rev = "67e71daa6eb039152e768b9268c1ee4ca89a47c2" }
-ytmusic = { git = "https://github.com/sonorahq/ytmusic-rs", rev = "f2f65a713e097698a18e8a30689a48c09da22923" }
+ytmusic = { git = "https://github.com/sonorahq/ytmusic-rs", rev = "8f7571d9fc0430ef8ebd8e30cb0429ea6a0146ee" }
 uniffi = "0.33"
 
 percent-encoding = "2.3"
@@ -205,20 +207,20 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = [
 rustls-platform-verifier = { path = "vendor/rustls-platform-verifier" }
 # Symphonia 0.6.1 plus a fix that decodes the 33-bit side channel of 32-bit stereo FLAC. Every
 # Symphonia crate comes from the fork, so the codec traits rodio and Sonora share stay one type.
-symphonia = { git = "https://github.com/sonorahq/Symphonia", rev = "b8600e881fdecd27a77925b7f74119efa8630c3a" }
-symphonia-core = { git = "https://github.com/sonorahq/Symphonia", rev = "b8600e881fdecd27a77925b7f74119efa8630c3a" }
-symphonia-common = { git = "https://github.com/sonorahq/Symphonia", rev = "b8600e881fdecd27a77925b7f74119efa8630c3a" }
-symphonia-metadata = { git = "https://github.com/sonorahq/Symphonia", rev = "b8600e881fdecd27a77925b7f74119efa8630c3a" }
-symphonia-bundle-flac = { git = "https://github.com/sonorahq/Symphonia", rev = "b8600e881fdecd27a77925b7f74119efa8630c3a" }
-symphonia-bundle-mp3 = { git = "https://github.com/sonorahq/Symphonia", rev = "b8600e881fdecd27a77925b7f74119efa8630c3a" }
-symphonia-codec-aac = { git = "https://github.com/sonorahq/Symphonia", rev = "b8600e881fdecd27a77925b7f74119efa8630c3a" }
-symphonia-codec-alac = { git = "https://github.com/sonorahq/Symphonia", rev = "b8600e881fdecd27a77925b7f74119efa8630c3a" }
-symphonia-codec-pcm = { git = "https://github.com/sonorahq/Symphonia", rev = "b8600e881fdecd27a77925b7f74119efa8630c3a" }
-symphonia-codec-vorbis = { git = "https://github.com/sonorahq/Symphonia", rev = "b8600e881fdecd27a77925b7f74119efa8630c3a" }
-symphonia-format-isomp4 = { git = "https://github.com/sonorahq/Symphonia", rev = "b8600e881fdecd27a77925b7f74119efa8630c3a" }
-symphonia-format-mkv = { git = "https://github.com/sonorahq/Symphonia", rev = "b8600e881fdecd27a77925b7f74119efa8630c3a" }
-symphonia-format-ogg = { git = "https://github.com/sonorahq/Symphonia", rev = "b8600e881fdecd27a77925b7f74119efa8630c3a" }
-symphonia-format-riff = { git = "https://github.com/sonorahq/Symphonia", rev = "b8600e881fdecd27a77925b7f74119efa8630c3a" }
+symphonia = { git = "https://github.com/sonorahq/Symphonia", rev = "6e60503b6484994a980b9af21f087bf054e76669" }
+symphonia-core = { git = "https://github.com/sonorahq/Symphonia", rev = "6e60503b6484994a980b9af21f087bf054e76669" }
+symphonia-common = { git = "https://github.com/sonorahq/Symphonia", rev = "6e60503b6484994a980b9af21f087bf054e76669" }
+symphonia-metadata = { git = "https://github.com/sonorahq/Symphonia", rev = "6e60503b6484994a980b9af21f087bf054e76669" }
+symphonia-bundle-flac = { git = "https://github.com/sonorahq/Symphonia", rev = "6e60503b6484994a980b9af21f087bf054e76669" }
+symphonia-bundle-mp3 = { git = "https://github.com/sonorahq/Symphonia", rev = "6e60503b6484994a980b9af21f087bf054e76669" }
+symphonia-codec-aac = { git = "https://github.com/sonorahq/Symphonia", rev = "6e60503b6484994a980b9af21f087bf054e76669" }
+symphonia-codec-alac = { git = "https://github.com/sonorahq/Symphonia", rev = "6e60503b6484994a980b9af21f087bf054e76669" }
+symphonia-codec-pcm = { git = "https://github.com/sonorahq/Symphonia", rev = "6e60503b6484994a980b9af21f087bf054e76669" }
+symphonia-codec-vorbis = { git = "https://github.com/sonorahq/Symphonia", rev = "6e60503b6484994a980b9af21f087bf054e76669" }
+symphonia-format-isomp4 = { git = "https://github.com/sonorahq/Symphonia", rev = "6e60503b6484994a980b9af21f087bf054e76669" }
+symphonia-format-mkv = { git = "https://github.com/sonorahq/Symphonia", rev = "6e60503b6484994a980b9af21f087bf054e76669" }
+symphonia-format-ogg = { git = "https://github.com/sonorahq/Symphonia", rev = "6e60503b6484994a980b9af21f087bf054e76669" }
+symphonia-format-riff = { git = "https://github.com/sonorahq/Symphonia", rev = "6e60503b6484994a980b9af21f087bf054e76669" }
 # RustAudio/rodio#920, which moves rodio to Symphonia 0.6, with its seeks fixed to keep the channel
 # order and to end the track when a seek lands past what the demuxer can reach, the cpal stream
 # under a device sink handed out so the PulseAudio stream can be renamed, and a decoder's codec

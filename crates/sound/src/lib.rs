@@ -8,14 +8,17 @@
 //! opens go through [`decode::Decoded`] rather than a type of its own.
 
 pub mod aac;
+mod ape;
 pub mod audio;
 pub mod decode;
 pub mod equalizer;
+mod feed;
 pub mod mp4;
 pub mod opus;
 pub mod output;
 pub mod radio;
 pub mod ranged;
+mod resample;
 pub mod sink;
 pub mod spectrum;
 pub mod stream;

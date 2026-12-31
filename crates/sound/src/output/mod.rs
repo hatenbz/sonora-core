@@ -50,6 +50,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
 
 use crate::audio::{self, Chain};
+use crate::feed::{Player, feed};
 use output_hog::Hog;
 #[cfg(target_os = "linux")]
 use output_host::host;
@@ -67,17 +68,16 @@ const BUFFERS: [u32; 6] = [128, 256, 512, 1024, 2048, 4096];
 /// The rate `BUFFER_FRAMES` and `BUFFERS` are counted at.
 const BUFFER_BASE_RATE: u32 = 48_000;
 
-/// How often to check a running stream or one without device events. This also limits how
+/// How often to check a running stream on a system without device events. This also limits how
 /// often a burst of events can trigger checks.
 const DEVICE_POLL: Duration = Duration::from_millis(500);
 
-/// How often a paused stream is checked. Starting to play checks it first, and announced changes
-/// wake the watch at once.
+/// How often a paused stream is checked, and a running one whose sound server announces changes.
+/// Starting to play checks a paused one first, and announced changes wake the watch at once.
 const IDLE_POLL: Duration = Duration::from_secs(5);
 
 /// How often a paused stream is checked while the sound server's events wake the watch for every
 /// change of its sinks, cards and default.
-#[cfg(target_os = "linux")]
 const HEARD_POLL: Duration = Duration::from_secs(60);
 
 /// How long a stream that has to reopen waits for the one it replaces to close, which the engines
@@ -741,16 +741,20 @@ impl Device {
         }
     }
 
-    /// Counts one output fewer playing. Once none is, the stream runs on until `settle` pauses it.
+    /// Counts one output fewer playing. Once none is, the stream runs on until `settle` pauses it,
+    /// which the watch is woken for.
     fn rest(&self) {
         let mut activity = self.activity();
         let Some(left) = activity.playing.checked_sub(1) else {
             return;
         };
         activity.playing = left;
-        if left == 0 {
-            activity.resting = Some(Instant::now());
+        if left > 0 {
+            return;
         }
+        activity.resting = Some(Instant::now());
+        drop(activity);
+        NUDGE.wake();
     }
 
     /// `open`, tried again while the device is busy, for as long as `RELEASE_WAIT`, or
@@ -782,17 +786,21 @@ impl Device {
     }
 
     /// How long the watch waits for its next look: `DEVICE_POLL` while the stream runs, and far
-    /// longer once it has paused.
+    /// longer once it has paused. A stream whose sound server announces what changes needs fewer
+    /// looks either way, but one about to pause is looked at soon for that.
     fn poll(&self) -> Duration {
         let activity = self.activity();
-        if activity.playing > 0 || activity.resting.is_some() {
-            return DEVICE_POLL;
-        }
         #[cfg(target_os = "linux")]
-        if output_host::served_id(&self.info.id) && output_host::hearing() {
-            return HEARD_POLL;
+        let heard = output_host::served_id(&self.info.id) && output_host::hearing();
+        #[cfg(not(target_os = "linux"))]
+        let heard = false;
+        match (activity.resting, activity.playing) {
+            (Some(_), _) => DEVICE_POLL,
+            (None, 0) if heard => HEARD_POLL,
+            (None, 0) => IDLE_POLL,
+            (None, _) if heard => IDLE_POLL,
+            (None, _) => DEVICE_POLL,
         }
-        IDLE_POLL
     }
 
     /// Pauses a stream nothing plays on once it has played its buffer out.
@@ -1031,7 +1039,7 @@ impl Stream {
 /// mixer, and the stream closes once no output is left on it.
 pub(crate) struct Output {
     chain: Chain,
-    sink: Arc<rodio::Player>,
+    sink: Arc<Player>,
     /// What every chunk appended to `sink` publishes its format into.
     format: audio::PublishedFormat,
     device: Arc<Device>,
@@ -1046,7 +1054,7 @@ impl Output {
     pub fn open(chain: Chain, changed: UnboundedSender<()>) -> Result<Self> {
         let device = Device::acquire()?;
         device.listen(changed);
-        let (sink, source) = rodio::Player::new();
+        let (sink, source) = feed();
         let format = audio::PublishedFormat::default();
         let integer = matches!(device.info.format.sample, Sample::Integer(_));
         device.add(chain.apply(source, format.clone(), device.info.format.rate, integer));
@@ -1059,7 +1067,7 @@ impl Output {
         })
     }
 
-    pub fn sink(&self) -> &Arc<rodio::Player> {
+    pub fn sink(&self) -> &Arc<Player> {
         &self.sink
     }
 
