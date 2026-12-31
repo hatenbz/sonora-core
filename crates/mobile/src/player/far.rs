@@ -441,10 +441,8 @@ impl Stage {
             return;
         };
         let now = match now {
+            now if state.apart => now.clone().for_friends(),
             now if state.held => now.clone(),
-            // only friends hear of it then, and a pause is none of theirs
-            now @ Now::Playing(_) if state.apart => now.clone(),
-            _ if state.apart => Now::Over,
             _ => return,
         };
         self.outbox.now.send_replace((now, *since));
