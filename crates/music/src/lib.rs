@@ -1590,6 +1590,15 @@ pub trait MusicProvider: Send + Sync {
         anyhow::bail!("this provider has no identities to choose from")
     }
 
+    /// What tells the identity in use apart from the others of the account, on every device of the listener
+    /// alike. `None` for a sign-in that is one identity.
+    fn acts_as(&self) -> Option<String> {
+        let mut identities = self.identities().into_iter();
+        identities
+            .find(|identity| identity.active)
+            .map(|identity| identity.account.id)
+    }
+
     /// A factory for the provider's playback engine that can work without sign-in and scan,
     /// so playback can start before the library has loaded. Only for a provider whose tracks
     /// are files.

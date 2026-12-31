@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use music::connect::{self, Command, DeviceKind, QueuedTrack, Repeat, Snapshot, Start};
-use music::{Track, TrackId, fitted};
+use music::{MusicProvider, Track, TrackId, fitted};
 use rooms::seat::Seat;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -50,6 +50,18 @@ impl Login {
                 server.unwrap_or_default(),
             ])),
         }
+    }
+
+    /// The account that `provider` is signed in to, which goes by its page, or by its id without one. `None`
+    /// is an account the device has not learned yet.
+    pub fn of(provider: &dyn MusicProvider, account: Option<&str>) -> Self {
+        let kind = provider.kind();
+        let Some(account) = account else {
+            return Self::unknown(kind);
+        };
+        let identity = provider.acts_as();
+        let server = provider.location();
+        Self::new(kind, account, identity.as_deref(), server.as_deref())
     }
 
     /// Some account with the provider of this `kind`.

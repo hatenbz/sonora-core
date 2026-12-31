@@ -530,6 +530,18 @@ impl MusicProvider for YouTubeProvider {
             .collect()
     }
 
+    /// The channel as the first account of a browser has it. The place of the account there depends on what
+    /// else that browser is signed in to, so another device has it at another one.
+    fn acts_as(&self) -> Option<String> {
+        match self.saved()? {
+            Saved::Cookies { page_id, .. } => Some(match page_id {
+                Some(page) => format!("0:{page}"),
+                None => "0".to_owned(),
+            }),
+            Saved::Guest => None,
+        }
+    }
+
     /// Points the stored cookies at another of their channels. The rotating cookie store stays,
     /// since every channel shares the one Google session.
     fn choose_identity(&self, id: &str) -> Result<()> {
@@ -618,5 +630,58 @@ impl MusicProvider for YouTubeProvider {
             agent: None,
             style: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGE: &str = "104";
+
+    /// What a device tells of a channel that its browser lists as the account `authuser`. `kept` says
+    /// whether it knows the channels of that account.
+    fn told(authuser: usize, page: Option<&str>, kept: bool) -> Option<String> {
+        let folder = std::env::temp_dir().join(format!("sonora-youtube-{:x}", fastrand::u128(..)));
+        let provider = YouTubeProvider {
+            credentials: folder.join("credentials.json"),
+            cookies: folder.join("cookies.json"),
+            resolved: folder.join("resolved.json"),
+            player: folder.join("player.json"),
+            remote: folder.join("remote"),
+        };
+        let channel = |page_id: Option<&str>| accounts::Channel {
+            authuser,
+            page_id: page_id.map(str::to_owned),
+            key: page_id.unwrap_or("@ada").to_owned(),
+            name: "Ada".to_owned(),
+            detail: None,
+        };
+        let channels = match kept {
+            true => vec![channel(None), channel(Some(PAGE))],
+            false => Vec::new(),
+        };
+        let saved = Saved::Cookies {
+            cookies: String::new(),
+            authuser,
+            page_id: page.map(str::to_owned),
+            channels,
+        };
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&provider.credentials, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let identity = provider.acts_as();
+        std::fs::remove_dir_all(&folder).unwrap();
+        identity
+    }
+
+    #[test]
+    fn a_channel_is_the_same_wherever_the_browser_lists_it() {
+        // an older app tells the place, which is the first one for most
+        for (page, first) in [(None, "0"), (Some(PAGE), "0:104")] {
+            for (authuser, kept) in [(0, true), (1, true), (0, false), (1, false)] {
+                let told = told(authuser, page, kept);
+                assert_eq!(told.as_deref(), Some(first), "{authuser} {kept}");
+            }
+        }
     }
 }

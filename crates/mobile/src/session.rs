@@ -927,18 +927,8 @@ impl Accounts {
     }
 
     fn login_of(&self, provider: &dyn MusicProvider) -> Login {
-        let Some(id) = held(&self.keys).get(provider.slug()).cloned() else {
-            return Login::unknown(provider.kind());
-        };
-        let identities = provider.identities();
-        let identity = identities.iter().find(|identity| identity.active);
-        let identity = identity.map(|identity| identity.account.id.as_str());
-        Login::new(
-            provider.kind(),
-            &id,
-            identity,
-            provider.location().as_deref(),
-        )
+        let account = held(&self.keys).get(provider.slug()).cloned();
+        Login::of(provider, account.as_deref())
     }
 
     /// The account here that plays music of `login`, or of the service of the slug `provider` when an older app
