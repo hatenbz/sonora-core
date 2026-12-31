@@ -4128,7 +4128,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 [[package]]
 name = "symphonia"
 version = "0.6.1"
-source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#b8600e881fdecd27a77925b7f74119efa8630c3a"
+source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#6e60503b6484994a980b9af21f087bf054e76669"
 dependencies = [
  "lazy_static",
  "symphonia-bundle-flac",
@@ -4159,7 +4159,7 @@ dependencies = [
 [[package]]
 name = "symphonia-bundle-flac"
 version = "0.6.1"
-source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#b8600e881fdecd27a77925b7f74119efa8630c3a"
+source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#6e60503b6484994a980b9af21f087bf054e76669"
 dependencies = [
  "log",
  "symphonia-common",
@@ -4170,7 +4170,7 @@ dependencies = [
 [[package]]
 name = "symphonia-bundle-mp3"
 version = "0.6.1"
-source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#b8600e881fdecd27a77925b7f74119efa8630c3a"
+source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#6e60503b6484994a980b9af21f087bf054e76669"
 dependencies = [
  "lazy_static",
  "log",
@@ -4180,7 +4180,7 @@ dependencies = [
 [[package]]
 name = "symphonia-codec-aac"
 version = "0.6.1"
-source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#b8600e881fdecd27a77925b7f74119efa8630c3a"
+source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#6e60503b6484994a980b9af21f087bf054e76669"
 dependencies = [
  "lazy_static",
  "log",
@@ -4191,7 +4191,7 @@ dependencies = [
 [[package]]
 name = "symphonia-codec-alac"
 version = "0.6.1"
-source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#b8600e881fdecd27a77925b7f74119efa8630c3a"
+source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#6e60503b6484994a980b9af21f087bf054e76669"
 dependencies = [
  "log",
  "symphonia-common",
@@ -4201,7 +4201,7 @@ dependencies = [
 [[package]]
 name = "symphonia-codec-pcm"
 version = "0.6.1"
-source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#b8600e881fdecd27a77925b7f74119efa8630c3a"
+source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#6e60503b6484994a980b9af21f087bf054e76669"
 dependencies = [
  "log",
  "symphonia-core",
@@ -4210,7 +4210,7 @@ dependencies = [
 [[package]]
 name = "symphonia-codec-vorbis"
 version = "0.6.1"
-source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#b8600e881fdecd27a77925b7f74119efa8630c3a"
+source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#6e60503b6484994a980b9af21f087bf054e76669"
 dependencies = [
  "log",
  "symphonia-common",
@@ -4220,7 +4220,7 @@ dependencies = [
 [[package]]
 name = "symphonia-common"
 version = "0.6.1"
-source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#b8600e881fdecd27a77925b7f74119efa8630c3a"
+source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#6e60503b6484994a980b9af21f087bf054e76669"
 dependencies = [
  "log",
  "symphonia-core",
@@ -4230,7 +4230,7 @@ dependencies = [
 [[package]]
 name = "symphonia-core"
 version = "0.6.1"
-source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#b8600e881fdecd27a77925b7f74119efa8630c3a"
+source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#6e60503b6484994a980b9af21f087bf054e76669"
 dependencies = [
  "bitflags",
  "bytemuck",
@@ -4243,7 +4243,7 @@ dependencies = [
 [[package]]
 name = "symphonia-format-isomp4"
 version = "0.6.1"
-source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#b8600e881fdecd27a77925b7f74119efa8630c3a"
+source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#6e60503b6484994a980b9af21f087bf054e76669"
 dependencies = [
  "log",
  "symphonia-common",
@@ -4254,7 +4254,7 @@ dependencies = [
 [[package]]
 name = "symphonia-format-mkv"
 version = "0.6.1"
-source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#b8600e881fdecd27a77925b7f74119efa8630c3a"
+source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#6e60503b6484994a980b9af21f087bf054e76669"
 dependencies = [
  "lazy_static",
  "log",
@@ -4265,7 +4265,7 @@ dependencies = [
 [[package]]
 name = "symphonia-format-ogg"
 version = "0.6.1"
-source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#b8600e881fdecd27a77925b7f74119efa8630c3a"
+source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#6e60503b6484994a980b9af21f087bf054e76669"
 dependencies = [
  "log",
  "symphonia-common",
@@ -4276,7 +4276,7 @@ dependencies = [
 [[package]]
 name = "symphonia-format-riff"
 version = "0.6.1"
-source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#b8600e881fdecd27a77925b7f74119efa8630c3a"
+source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#6e60503b6484994a980b9af21f087bf054e76669"
 dependencies = [
  "extended",
  "log",
@@ -4287,7 +4287,7 @@ dependencies = [
 [[package]]
 name = "symphonia-metadata"
 version = "0.6.1"
-source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#b8600e881fdecd27a77925b7f74119efa8630c3a"
+source = "git+https://github.com/sonorahq/Symphonia?rev=6e60503b6484994a980b9af21f087bf054e76669#6e60503b6484994a980b9af21f087bf054e76669"
 dependencies = [
  "lazy_static",
  "log",
