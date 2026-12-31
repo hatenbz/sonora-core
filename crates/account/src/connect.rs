@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use music::connect::{self, Command, DeviceKind, QueuedTrack, Repeat, Snapshot, Start};
-use music::{Track, TrackId};
+use music::{Track, TrackId, fitted};
 use rooms::seat::Seat;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -158,12 +158,14 @@ pub struct Companion {
 impl Companion {
     pub fn new(device: &Device) -> Self {
         let about = device.about.as_ref();
+        let mut name = crate::called(&device.name).to_owned();
+        fitted::name(&mut name);
         Self {
             id: device.id,
             device: connect::Device {
                 id: key(device.id),
                 unit: None,
-                name: crate::called(&device.name).to_owned(),
+                name,
                 kind: match device.kind.as_str() {
                     "computer" => DeviceKind::Computer,
                     "phone" => DeviceKind::Phone,
@@ -275,7 +277,9 @@ impl There {
             Some(told) => (told.login, told.lyrics, Arc::unwrap_or_clone(told.state)),
             None => (None, None, plain(found)),
         };
-        let volume = found.volume.map_or(1., |percent| f32::from(percent) / 100.);
+        let volume = found
+            .volume
+            .map_or(1., |percent| f32::from(percent.min(100)) / 100.);
         state.playing = found.playing;
         state.position = Duration::from_millis(found.position_ms);
         state.duration = Duration::from_millis(found.song.duration_ms);
@@ -304,7 +308,7 @@ impl There {
             lyrics,
             state: Arc::new(state),
             began: found.began,
-            title: found.song.name.clone(),
+            title: crate::track(&found.song).name,
             tracks: tracks
                 .filter_map(|song| Some((provided(song)?, crate::track(song))))
                 .collect(),
@@ -582,6 +586,10 @@ mod tests {
         assert_eq!(there.state.shuffle, Some(Shuffle::Smart));
         assert_eq!(there.state.volume, 0.4);
         assert!(there.state.live_position() >= Duration::from_secs(5));
+
+        // a volume over the whole one would play far too loud
+        found.volume = Some(u8::MAX);
+        assert_eq!(There::new(&found).state.volume, 1.);
 
         // details of another song say nothing about this one
         found.song = song("c");
