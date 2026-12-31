@@ -428,7 +428,8 @@ impl Stage {
         });
     }
 
-    /// Takes in what plays or waits on this phone, which the others hear of while it has playback.
+    /// Takes in what plays or waits on this phone, which the account hears of while it has playback or takes no part
+    /// in Sonora Remote.
     pub(super) fn plays(&self, now: Now) {
         let mut state = self.state();
         state.own = Some((now, Instant::now()));
@@ -436,9 +437,17 @@ impl Stage {
     }
 
     fn pass_on(&self, state: &State) {
-        if let Some(own) = state.own.as_ref().filter(|_| state.held) {
-            self.outbox.now.send_replace(own.clone());
-        }
+        let Some((now, since)) = &state.own else {
+            return;
+        };
+        let now = match now {
+            now if state.held => now.clone(),
+            // only friends hear of it then, and a pause is none of theirs
+            now @ Now::Playing(_) if state.apart => now.clone(),
+            _ if state.apart => Now::Over,
+            _ => return,
+        };
+        self.outbox.now.send_replace((now, *since));
     }
 
     /// Takes playback from every other device.
@@ -817,8 +826,8 @@ impl Stage {
         }
     }
 
-    /// Takes in whether Sonora Remote is on. Without it the phone plays by itself, and the others neither hear
-    /// of that nor pause for it. A phone that plays as it comes back takes playback with the next connection.
+    /// Takes in whether Sonora Remote is on. Without it the phone plays by itself, and the other devices neither hear
+    /// of that nor pause for it, while friends still see what plays. A phone that plays as it comes back takes playback with the next connection.
     pub fn take_part(&self, on: bool) {
         let mut state = self.state();
         if state.apart != on {
@@ -834,6 +843,7 @@ impl Stage {
         if state.held {
             self.release(&mut state);
         }
+        self.pass_on(&state);
         drop(state);
         self.forget();
     }
