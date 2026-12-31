@@ -136,8 +136,7 @@ pub(crate) struct Following {
     opened: watch::Sender<u64>,
     /// Counts the sign-ins and sign-outs.
     members: watch::Sender<u64>,
-    /// Whether Sonora Remote is on. The account counts every open connection as a device that can be
-    /// controlled, so there is none without it.
+    /// Whether Sonora Remote is on. Every connection is opened with or without it.
     remote: watch::Sender<bool>,
     /// What moves the player.
     hands: OnceLock<Hands>,
@@ -299,11 +298,12 @@ impl Following {
             members.borrow_and_update();
             let shares = *remote.borrow_and_update();
             let wanted = self.wants_word();
-            let member = self.member().filter(|_| shares);
+            let member = self.member();
             if let Some(stage) = self.stage() {
                 match (&member, wanted) {
                     // what was on its way here as the phone was signed out or Sonora Remote switched off
                     (None, _) => stage.forget(),
+                    _ if !shares => stage.forget(),
                     // in this order, since a device that is out of reach may well play on
                     (Some(_), false) if followed => {
                         stage.connected(Vec::new());
@@ -323,7 +323,7 @@ impl Following {
                         self.hear(news);
                     }
                 };
-                account::follow(member, "phone", &self.hurry, hear).await;
+                account::follow(member, "phone", shares, &self.hurry, hear).await;
                 // the sync finds out by itself that the sign-in ended
                 self.sync_now();
                 std::future::pending::<()>().await
@@ -499,8 +499,7 @@ impl Following {
         }
     }
 
-    /// Syncs whenever that is asked for and after every change made here. While the app is in front without
-    /// Sonora Remote it also does so every now and then, since nothing tells it of a change made elsewhere.
+    /// Syncs whenever that is asked for and after every change made here.
     pub async fn keep_up(&self) {
         let settled = || async {
             self.history.edited().await;
@@ -508,11 +507,10 @@ impl Following {
         };
         loop {
             let failed = self.state().sync == HistorySync::Waiting;
-            let unaware = !*self.remote.borrow() && *self.front.borrow();
             tokio::select! {
                 () = self.due.notified() => {}
                 () = settled() => {}
-                () = tokio::time::sleep(AGAIN), if failed || unaware => {}
+                () = tokio::time::sleep(AGAIN), if failed => {}
             }
             if let Some(member) = self.member() {
                 self.sync(member).await;
@@ -882,8 +880,8 @@ impl Sonora {
     }
 
     /// Switches Sonora Remote, by which the listener's devices share one playback and control each other. A phone
-    /// without it plays by itself: the others do not see it, and the account does not tell what plays here right
-    /// now. The history is kept in step either way.
+    /// without it plays by itself: the others neither see it nor what plays here. Friends still do, and the
+    /// history is kept in step either way.
     pub fn set_sonora_remote(&self, on: bool) {
         self.accounts.settings.set_remote(on);
         self.following.share_playback(on);
@@ -1024,11 +1022,12 @@ mod tests {
         (asked, body)
     }
 
-    /// Opens the connection the next request asks for, over which the account tells its events.
-    async fn opens(server: &TcpListener) -> TcpStream {
+    /// Opens the connection the next request asks for, with Sonora Remote on or off, over which the account tells
+    /// its events.
+    async fn opens(server: &TcpListener, remote: bool) -> TcpStream {
         const LIVE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
         let (mut stream, asked, _) = request(server).await;
-        assert_eq!(asked, "GET /api/live?kind=phone");
+        assert_eq!(asked, format!("GET /api/live?kind=phone&remote={remote}"));
         stream.write_all(LIVE).await.unwrap();
         stream
     }
@@ -1081,7 +1080,7 @@ mod tests {
         following.come_to_front(true);
         let serving = async {
             for _ in 0..2 {
-                let stream = opens(&server).await;
+                let stream = opens(&server, true).await;
                 // one that fails is told again
                 for status in ["503 Service Unavailable", "204 No Content"] {
                     let (asked, body) = answer(&server, status).await;
@@ -1091,7 +1090,7 @@ mod tests {
                 drop(stream);
                 following.reconnected();
             }
-            let _stream = opens(&server).await;
+            let _stream = opens(&server, true).await;
             answer(&server, "204 No Content").await;
             outbox.about.send_modify(|about| about.idle = false);
             let (_, body) = answer(&server, "204 No Content").await;
@@ -1105,20 +1104,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_phone_without_sonora_remote_has_no_connection() {
+    async fn a_phone_without_sonora_remote_connects_apart_from_the_others() {
         let (server, member) = server().await;
         let following = Following::of(history(), Some(member), Outbox::new().0);
         following.come_to_front(true);
         let serving = async {
-            let mut stream = opens(&server).await;
+            let mut stream = opens(&server, true).await;
             following.share_playback(false);
             let ended = timeout(Duration::from_secs(5), stream.read(&mut [0; 16])).await;
             assert!(matches!(ended, Ok(Ok(0) | Err(_))));
-            let again = timeout(Duration::from_millis(200), server.accept()).await;
-            assert!(again.is_err());
+            let _apart = opens(&server, false).await;
             assert!(!following.account().unwrap().remote);
             following.share_playback(true);
-            opens(&server).await;
+            opens(&server, true).await;
         };
         tokio::select! {
             () = following.listen() => unreachable!(),
@@ -1171,7 +1169,7 @@ mod tests {
             () = following.listen() => unreachable!(),
             () = following.run_errands(&waiting) => unreachable!(),
             paths = asked => {
-                assert_eq!(paths, ["GET /api/live?kind=phone", "POST /api/playing/order"]);
+                assert_eq!(paths, ["GET /api/live?kind=phone&remote=true", "POST /api/playing/order"]);
             }
         }
     }

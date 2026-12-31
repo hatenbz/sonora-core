@@ -1041,17 +1041,21 @@ async fn nothing_of_the_other_devices_stays_after_a_sign_out() {
 async fn a_phone_without_sonora_remote_plays_by_itself() {
     let mut phone = Phone::playing(&["a", "b"], 0).await;
     phone.stage.take_part(false);
-    assert!(phone.told().is_none() && phone.idle());
+    let song = |phone: &Phone| Some(phone.told()?.state.track.as_ref()?.id.clone());
+    // the account hears of it for the friends
+    assert_eq!(song(&phone).as_deref(), Some("a"));
+    assert!(phone.idle());
     assert!(phone.stage.devices().is_empty());
     phone.rig.album(&["c"], 0).reaches(30);
     phone.settle().await;
     assert!(phone.rig.deck.wants_play);
-    assert!(phone.told().is_none() && phone.idle());
+    assert_eq!(song(&phone).as_deref(), Some("c"));
+    assert!(phone.idle());
     assert_eq!(phone.sent(), []);
 
     // it plays on as the listener switches that back on, so the others pause
     phone.stage.take_part(true);
-    assert_eq!(phone.told().unwrap().state.track.as_ref().unwrap().id, "c");
+    assert_eq!(song(&phone).as_deref(), Some("c"));
     phone.stage.opened();
     assert_eq!(phone.sent(), [Errand::Take]);
 }
