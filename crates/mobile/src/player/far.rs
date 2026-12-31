@@ -90,6 +90,9 @@ pub struct AwayDevice {
     pub volume: Option<u8>,
     /// The source its lyrics are from, as [`Lyrics::source`](crate::Lyrics::source) names it, once it shows some.
     pub lyrics: Option<String>,
+    /// Whether it lets others switch the similar tracks behind its queue. An older app does not, and then
+    /// [`Playback::autoplay`] is the setting of this phone.
+    pub switches_autoplay: bool,
 }
 
 /// Something the account is to do for the player, and when it was asked for.
@@ -194,6 +197,7 @@ struct State {
     volume: Option<Held<u8>>,
     shuffle: Option<Held<Shuffle>>,
     repeat: Option<Held<music::connect::Repeat>>,
+    autoplay: Option<Held<bool>>,
     /// Whether Sonora Remote is off, so the player here is no concern of the other devices.
     apart: bool,
     /// Whether playback is here. The other devices pause for it, and are told of the player here.
@@ -267,6 +271,9 @@ impl State {
         if let Some(held) = self.repeat.as_ref().filter(|held| held.holds(&device)) {
             Arc::make_mut(&mut there.state).repeat = Some(held.value);
         }
+        if let Some(held) = self.autoplay.as_ref().filter(|held| held.holds(&device)) {
+            Arc::make_mut(&mut there.state).autoplay = Some(held.value);
+        }
         Some(there)
     }
 
@@ -303,6 +310,8 @@ impl State {
         self.shuffle
             .take_if(|held| Some(held.value.shuffles()) == shuffles);
         self.repeat.take_if(|held| Some(held.value) == state.repeat);
+        self.autoplay
+            .take_if(|held| Some(held.value) == state.autoplay);
     }
 
     /// Forgets what was foreseen of a device and did not come. Answers whether there was anything, and whether
@@ -314,6 +323,7 @@ impl State {
             self.volume.take_if(|held| over(held.asked)).is_some(),
             self.shuffle.take_if(|held| over(held.asked)).is_some(),
             self.repeat.take_if(|held| over(held.asked)).is_some(),
+            self.autoplay.take_if(|held| over(held.asked)).is_some(),
         ];
         let foreseen = self.foreseen.take_if(|asked| !asked.holds());
         let ignored = foreseen.as_ref().is_some_and(|asked| asked.shift.new_track);
@@ -322,7 +332,8 @@ impl State {
 
     fn forget_foreseen(&mut self) {
         (self.foreseen, self.playing) = (None, None);
-        (self.volume, self.shuffle, self.repeat) = (None, None, None);
+        (self.volume, self.shuffle) = (None, None);
+        (self.repeat, self.autoplay) = (None, None);
     }
 }
 
@@ -1269,7 +1280,7 @@ impl Stage {
         let now = &there.state;
         let own = self.own();
         let mut playback = Playback {
-            autoplay: own.playback.autoplay,
+            autoplay: now.autoplay.unwrap_or(own.playback.autoplay),
             tap: self.taps.load(Ordering::Relaxed),
             ..Playback::default()
         };
@@ -1326,6 +1337,7 @@ impl Stage {
             kind: PlaybackDevice::from(&companion.device).kind,
             volume: held.map(|held| held.value).or(volume),
             lyrics: lyrics.map(|source| source_title(source).to_owned()),
+            switches_autoplay: now.autoplay.is_some(),
         });
         let listed = |rows: &[QueuedTrack]| -> Vec<Queued> {
             let songs = rows.iter().enumerate();
@@ -1540,6 +1552,10 @@ impl Stage {
                 send(Order::Repeat {
                     repeat: sonora::repeat_there(repeat),
                 });
+            }
+            Command::Autoplay(on) if now.autoplay.is_some() => {
+                state.autoplay = Some(Held::new(&away.there.device.id, *on));
+                send(Order::Autoplay { on: *on });
             }
             Command::Jump(uid) => {
                 let ahead = at(uid, &now.upcoming);
@@ -1767,6 +1783,10 @@ impl Stage {
         state.took.iter_mut().for_each(back);
         state
             .playing
+            .iter_mut()
+            .for_each(|held| back(&mut held.asked));
+        state
+            .autoplay
             .iter_mut()
             .for_each(|held| back(&mut held.asked));
         drop(state);

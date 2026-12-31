@@ -430,6 +430,7 @@ pub fn order(
         Command::Repeat(repeat) => Order::Repeat {
             repeat: repeat_there(*repeat),
         },
+        Command::Autoplay(on) => Order::Autoplay { on: *on },
         Command::Enqueue { id, .. } => Order::Queue {
             songs: vec![song(id)?],
             spot: Spot::End,

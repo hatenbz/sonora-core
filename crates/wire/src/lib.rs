@@ -288,6 +288,10 @@ pub enum Order {
     Repeat {
         repeat: Repeat,
     },
+    /// Switches the similar songs that follow the queue.
+    Autoplay {
+        on: bool,
+    },
     Volume {
         percent: u8,
     },

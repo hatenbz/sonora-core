@@ -36,6 +36,14 @@ pub enum Repeat {
     One,
 }
 
+impl Repeat {
+    /// Whether the queue ever runs out, which leaves room for similar songs behind it. Repeating all of it
+    /// would never loop back to its start with them there.
+    pub fn runs_out(self) -> bool {
+        self != Self::All
+    }
+}
+
 /// How a queue shuffles. Smart shuffle is a kind of shuffle, so switching shuffle off ends it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -139,6 +147,9 @@ pub struct Snapshot {
     pub volume: f32,
     pub shuffle: Option<Shuffle>,
     pub repeat: Option<Repeat>,
+    /// Whether similar songs follow the queue. `None` for a device that does not let others switch them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autoplay: Option<bool>,
     /// The wall-clock time at which `position` was measured, absent for play commands. Another
     /// device's clock may differ, so it is not written out.
     #[serde(skip)]
@@ -170,6 +181,7 @@ impl Snapshot {
             () if self.duration != before.duration => "duration",
             () if self.shuffle != before.shuffle => "shuffle",
             () if self.repeat != before.repeat => "repeat",
+            () if self.autoplay != before.autoplay => "autoplay",
             () if self.position.abs_diff(before.live_position()) > Duration::from_secs(2) => {
                 "position"
             }
@@ -236,6 +248,8 @@ pub enum Command {
     Volume(f32),
     Shuffle(Shuffle),
     Repeat(Repeat),
+    /// Switches the similar songs behind the queue, on a device whose snapshot tells of them.
+    Autoplay(bool),
     /// Adds a track to the end of the hand-made queue, with the id of whoever queued it when
     /// the provider says who that is. Sent to another device, `added_by` is left out. The id is
     /// the provider's own, since a file or a station never goes to another device.

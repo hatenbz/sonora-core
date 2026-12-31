@@ -490,6 +490,33 @@ async fn the_modes_and_the_volume_change_there() {
 }
 
 #[tokio::test]
+async fn similar_songs_are_switched_there_by_an_app_that_tells_of_them() {
+    let mut phone = Phone::new().await;
+    let telling = |on| {
+        let state = Snapshot {
+            autoplay: Some(on),
+            ..queue(&["u", "y"], 0, true)
+        };
+        told_by(DESK, Some(login()), state)
+    };
+    phone.stage.found(telling(false));
+    let shown = phone.handle.playback();
+    assert!(!shown.autoplay && shown.away.unwrap().switches_autoplay);
+    assert!(phone.handle.tap(Command::Autoplay(true)).autoplay);
+    assert_eq!(phone.order(), (DESK, Asked::Autoplay { on: true }));
+    // a word from before the tap does not undo it, and one that never comes does
+    phone.stage.found(telling(false));
+    assert!(phone.handle.playback().autoplay);
+    phone.stage.wait(Duration::from_secs(11));
+    assert!(!phone.handle.playback().autoplay);
+    // the phone keeps its own setting
+    assert!(phone.rig.deck.order.autoplay());
+
+    phone.stage.found(plays(&["u", "y"], 0, true));
+    assert!(!phone.handle.playback().away.unwrap().switches_autoplay);
+}
+
+#[tokio::test]
 async fn every_edit_of_the_queue_there_names_the_occurrence() {
     let mut phone = Phone::new().await;
     phone

@@ -724,6 +724,7 @@ async fn control(shared: &Arc<Shared>, device: &str, command: Command) -> Result
         }
         Command::Shuffle(_)
         | Command::Repeat(_)
+        | Command::Autoplay(_)
         | Command::SetQueue { .. }
         | Command::SelectQueue(_)
         | Command::Start(_) => Ok(()),

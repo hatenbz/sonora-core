@@ -172,8 +172,10 @@ async fn the_player_here_does_what_another_device_asks() {
         repeat: account::Repeat::One,
     });
     phone.handle.obey(Asked::Shuffle { on: true });
+    phone.handle.obey(Asked::Autoplay { on: false });
     phone.settle().await;
     let there = phone.told().unwrap();
+    assert_eq!(there.state.autoplay, Some(false));
     assert!(!there.state.playing);
     assert_eq!(
         (there.state.repeat, there.state.shuffle),
