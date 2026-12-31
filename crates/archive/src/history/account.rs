@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use music::cover::is_public;
-use music::{ArtistRef, ItemId, TrackId, picture};
+use music::{ArtistRef, ItemId, Track, TrackId, picture};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 use sha2::{Digest as _, Sha256};
 use wire::{Artist, History, MOST_CHANGES, Play, PlayKey, SAME_PLAY_MS, Song, Sync, Synced};
@@ -245,7 +245,7 @@ impl Store {
     /// Writes a play of another device into the log, unless the log has it. Returns whether it was
     /// new. One without a cover, which the server never holds for a song of the listener's own server,
     /// takes the cover the log has for that song. No device tells of a file or a station by its address,
-    /// so a play that names one stays out.
+    /// so a play that names one stays out. The names are cut to a length that can be drawn.
     fn learn_play(&self, transaction: &Transaction, play: &Play, key: &PlayKey) -> Result<bool> {
         if TrackId::from(play.song.track.as_str()).provider().is_none() {
             return Ok(false);
@@ -284,6 +284,14 @@ impl Store {
             .iter()
             .map(|artist| artist.name.as_str())
             .collect();
+        let shown = Track {
+            name: song.name.clone(),
+            artists: names.join(", ").into(),
+            artist_refs: artists.into(),
+            album: song.album.as_str().into(),
+            ..Track::default()
+        }
+        .fitted();
         transaction
             .prepare_cached(&format!(
                 "INSERT OR IGNORE INTO plays (
@@ -298,10 +306,10 @@ impl Store {
                     song.provider,
                     track_id,
                     play.at,
-                    song.name,
-                    names.join(", "),
-                    serde_json::to_string(&artists).unwrap_or_default(),
-                    song.album,
+                    shown.name,
+                    &*shown.artists,
+                    serde_json::to_string(&shown.artist_refs[..]).unwrap_or_default(),
+                    &*shown.album,
                     song.album_id,
                     song.cover.as_deref().filter(|cover| picture::is_web(cover)),
                     music::length(Duration::from_millis(song.duration_ms)).as_millis() as i64,

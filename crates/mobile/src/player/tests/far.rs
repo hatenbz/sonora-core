@@ -1042,8 +1042,15 @@ async fn a_phone_without_sonora_remote_plays_by_itself() {
     let mut phone = Phone::playing(&["a", "b"], 0).await;
     phone.stage.take_part(false);
     let song = |phone: &Phone| Some(phone.told()?.state.track.as_ref()?.id.clone());
-    // the account hears of it for the friends
+    // the account hears of it for the friends, who see the song alone
     assert_eq!(song(&phone).as_deref(), Some("a"));
+    let Now::Playing(told) = phone.outbox.now.borrow().0.clone() else {
+        panic!("nothing plays");
+    };
+    assert_eq!(
+        (told.next.len(), told.details, told.volume),
+        (0, None, None)
+    );
     assert!(phone.idle());
     assert!(phone.stage.devices().is_empty());
     phone.rig.album(&["c"], 0).reaches(30);

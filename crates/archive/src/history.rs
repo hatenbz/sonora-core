@@ -1039,6 +1039,42 @@ mod tests {
         }
 
         #[test]
+        fn a_play_of_another_device_has_names_that_can_be_drawn() {
+            use wire::{Artist, Play, Song};
+
+            let (_folder, store) = device();
+            store.join().unwrap();
+            let long = "a\u{301}".repeat(100_000);
+            let told = Play {
+                at: HOUR,
+                song: Song {
+                    provider: "tidal".into(),
+                    track: "1".into(),
+                    name: long.clone(),
+                    album: long.clone(),
+                    artists: vec![Artist {
+                        name: long,
+                        ..Artist::default()
+                    }],
+                    ..Song::default()
+                },
+                ..Play::default()
+            };
+            let told = History {
+                plays: vec![told],
+                ..History::default()
+            };
+            assert!(exchange(&store, told).1);
+            let shown = store.load("spotify:ada", Some("tidal")).unwrap();
+            let [play] = &shown[..] else {
+                panic!("the play is missing");
+            };
+            for name in [&*play.name, &*play.artists, &*play.album] {
+                assert!(name.len() <= 1024 && name.starts_with('a'));
+            }
+        }
+
+        #[test]
         fn an_answer_of_the_last_account_stays_out_of_the_next_ones_log() {
             let (_phone_folder, phone) = device();
             phone.join().unwrap();

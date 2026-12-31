@@ -296,7 +296,8 @@ pub fn song(provider: &str, track: &Track) -> Song {
 
 /// The track that `song` stands for on a device signed in to the same service. It cannot be played
 /// when it is a file of another device. What the server says may only name a song of a service and a
-/// cover on the web, never a file, a share or a stream for this device to open.
+/// cover on the web, never a file, a share or a stream for this device to open. Its names are cut to a
+/// length that can be drawn.
 pub fn track(song: &Song) -> Track {
     let names: Vec<&str> = song.artists.iter().map(|artist| &*artist.name).collect();
     let id = (!song.track.is_empty())
@@ -332,6 +333,7 @@ pub fn track(song: &Song) -> Track {
         .into(),
         ..Track::default()
     }
+    .fitted()
 }
 
 /// What finds `song` on another service, or `None` for a song without a title.
@@ -564,6 +566,26 @@ mod tests {
             assert!(track.id.is_some() && track.playable);
         }
         assert_eq!(told("7", "").duration, music::LONGEST_TRACK);
+    }
+
+    /// The server passes the songs of an order on unread, and a queue is drawn and saved.
+    #[test]
+    fn a_song_of_the_account_has_names_that_can_be_drawn() {
+        let long = "a\u{301}".repeat(100_000);
+        let track = track(&Song {
+            track: "7".to_owned(),
+            name: long.clone(),
+            album: long.clone(),
+            artists: vec![Artist {
+                name: long,
+                ..Artist::default()
+            }],
+            ..Song::default()
+        });
+        let names = [&*track.name, &*track.artists, &*track.album];
+        for name in names.into_iter().chain([&*track.artist_refs[0].name]) {
+            assert!(name.len() <= 1024 && name.starts_with('a'));
+        }
     }
 
     #[test]

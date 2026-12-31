@@ -4,6 +4,7 @@
 use std::fmt;
 
 use anyhow::{Context as _, Result};
+use music::fitted;
 use serde::{Deserialize, Serialize};
 
 use crate::room::{CODE_LENGTH, Room};
@@ -125,6 +126,10 @@ impl Seat {
         self.ticket.server = server::socket(&self.ticket.server)?.to_string();
         self.room.members.truncate(MOST_MEMBERS);
         self.room.members.iter_mut().for_each(|member| member.vet());
+        fitted::name(&mut self.room.provider);
+        if let Some(wait) = &mut self.wait {
+            fitted::name(&mut wait.song);
+        }
         Some(self)
     }
 }
@@ -168,6 +173,20 @@ mod tests {
         let mut coded = seat(&[]);
         coded.room.code = "../1".to_owned();
         assert_eq!(coded.vetted(), None);
+    }
+
+    #[test]
+    fn a_seat_another_device_told_of_has_names_that_can_be_drawn() {
+        let long = "a\u{301}".repeat(5_000);
+        let mut told = seat(&[]);
+        told.room.provider = long.clone();
+        told.wait = Some(Wait {
+            song: long,
+            looking: true,
+        });
+        let vetted = told.vetted().unwrap();
+        assert!(vetted.room.provider.len() <= 1024);
+        assert!(vetted.wait.unwrap().song.len() <= 1024);
     }
 
     #[test]

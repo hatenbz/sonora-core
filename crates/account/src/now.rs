@@ -23,6 +23,22 @@ pub enum Now {
     Over,
 }
 
+impl Now {
+    /// What the account hears from a device that takes no part in Sonora Remote. Only friends see it, so it
+    /// is the song that plays and since when, and nothing else of the player.
+    pub fn for_friends(self) -> Self {
+        match self {
+            Self::Playing(playing) => Self::Playing(Box::new(Playing {
+                song: playing.song,
+                position_ms: playing.position_ms,
+                began: playing.began,
+                ..Playing::default()
+            })),
+            Self::Paused(_) | Self::Over => Self::Over,
+        }
+    }
+}
+
 /// How long another song may take to follow the one before it. The end of the music is told once it is that
 /// old.
 pub const GAP: Duration = Duration::from_secs(2);
