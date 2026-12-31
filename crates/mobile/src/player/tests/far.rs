@@ -517,6 +517,56 @@ async fn similar_songs_are_switched_there_by_an_app_that_tells_of_them() {
 }
 
 #[tokio::test]
+async fn a_late_report_does_not_undo_a_skip_back() {
+    let songs = ["t", "u", "y", "z"];
+    let report = |index: usize| {
+        let mut state = queue(&songs, index, true);
+        state.position = Duration::ZERO;
+        told_by(DESK, Some(login()), state)
+    };
+    let mut phone = Phone::new().await;
+    phone.stage.found(plays(&songs, 0, true));
+    let ways = [
+        Command::Next,
+        Command::Next,
+        Command::Next,
+        Command::StepBack,
+        Command::StepBack,
+    ];
+    let shown = ways.map(|way| phone.handle.tap(way).track.unwrap().name);
+    assert_eq!(shown, ["u", "y", "z", "y", "u"]);
+    assert_eq!(phone.sent().len(), 5);
+    // the desk carries them out one after another, and tells of each
+    for index in [1, 2, 3, 2, 1] {
+        phone.stage.found(report(index));
+        assert_eq!(phone.name(), "u");
+    }
+    // from there on its word counts again
+    phone.stage.found(report(2));
+    assert_eq!(phone.name(), "y");
+}
+
+#[tokio::test]
+async fn previous_means_on_the_device_what_the_phone_shows() {
+    let mut phone = Phone::new().await;
+    // it has seen the song before play there, so it knows its name
+    phone.stage.found(plays(&["u", "y", "z"], 0, true));
+    let mut state = queue(&["u", "y", "z"], 1, true);
+    state.position = Duration::from_secs(4);
+    phone.stage.found(told_by(DESK, Some(login()), state));
+    assert_eq!(phone.name(), "y");
+    // past its opening the song starts over, whatever the clock of the desk says by then
+    phone.handle.tap(Command::Previous);
+    assert_eq!(phone.name(), "y");
+    assert_eq!(phone.order().1, Asked::Seek { position_ms: 0 });
+    // and from its opening it goes to the song before by name
+    phone.handle.tap(Command::Previous);
+    assert_eq!(phone.name(), "u");
+    let order = phone.order().1;
+    assert!(matches!(order, Asked::Jump { uid: Some(uid), .. } if uid == "there-u"));
+}
+
+#[tokio::test]
 async fn every_edit_of_the_queue_there_names_the_occurrence() {
     let mut phone = Phone::new().await;
     phone

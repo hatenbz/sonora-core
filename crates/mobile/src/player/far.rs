@@ -300,9 +300,6 @@ impl State {
             return;
         };
         let state = &there.state;
-        if let Some(asked) = &mut self.foreseen {
-            asked.shift.reported = state.clone();
-        }
         self.foreseen.take_if(|asked| asked.shift.landed(state));
         self.playing.take_if(|held| held.value.0 == state.playing);
         self.volume.take_if(|held| Some(held.value) == *volume);
@@ -325,9 +322,13 @@ impl State {
             self.repeat.take_if(|held| over(held.asked)).is_some(),
             self.autoplay.take_if(|held| over(held.asked)).is_some(),
         ];
+        let arrived = self.foreseen.take_if(|asked| asked.shift.rests()).is_some();
         let foreseen = self.foreseen.take_if(|asked| !asked.holds());
         let ignored = foreseen.as_ref().is_some_and(|asked| asked.shift.new_track);
-        (held.contains(&true) || foreseen.is_some(), ignored)
+        (
+            held.contains(&true) || arrived || foreseen.is_some(),
+            ignored,
+        )
     }
 
     fn forget_foreseen(&mut self) {
@@ -1515,11 +1516,23 @@ impl Stage {
                 state.foresee(Shifting::Skip, skipped_forward(now));
             }
             Command::Previous => {
-                send(Order::Previous);
-                let back = skipped_back(now).filter(|_| now.live_position() <= RESTART_AFTER);
-                match back {
-                    Some(back) => state.foresee(Shifting::Skip, Some(back)),
-                    None => state.foresee(Shifting::Seek, Some(seeked(now, Duration::ZERO))),
+                let foreseen = state.foreseen.as_ref().filter(|asked| asked.holds());
+                let travels = foreseen.is_some_and(|asked| asked.shift.travels());
+                // The clock there may be on the other side of the limit, so the device is told which of the
+                // two it is. Before it is on the song that is shown here its clock cannot be ahead.
+                match skipped_back(now) {
+                    Some(_) if now.live_position() > RESTART_AFTER => {
+                        return self.pass(state, away, &Command::Seek(Duration::ZERO));
+                    }
+                    Some(back) if travels => {
+                        send(Order::Previous);
+                        state.foresee(Shifting::Skip, Some(back));
+                    }
+                    Some(_) => return self.pass(state, away, &Command::StepBack),
+                    None => {
+                        send(Order::Previous);
+                        state.foresee(Shifting::Seek, Some(seeked(now, Duration::ZERO)));
+                    }
                 }
             }
             Command::StepBack => {
@@ -1803,7 +1816,7 @@ impl State {
         };
         let reported = told.state.clone();
         let before = self.foreseen.take().filter(Foreseen::holds);
-        let pending = before.as_ref().filter(|asked| asked.shift.new_track);
+        let pending = before.as_ref().filter(|asked| asked.shift.travels());
         let kind = match (kind, pending) {
             (Shifting::Edit, Some(asked)) => asked.shift.kind,
             _ => kind,
@@ -1814,13 +1827,12 @@ impl State {
             _ => {}
         }
         self.foreseen = Some(Foreseen {
-            shift: Shift {
-                new_track: current_id(&state) != current_id(&reported),
-                state: Arc::new(state),
-                reported,
+            shift: Shift::new(
                 kind,
-                asked: SystemTime::now(),
-            },
+                Arc::new(state),
+                reported,
+                before.as_ref().map(|asked| &asked.shift),
+            ),
             at: Instant::now(),
             from: before.and_then(|asked| asked.from),
         });
