@@ -9,7 +9,6 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result};
-use music::connect::Repeat;
 use music::features::{AiMarks, Radio};
 use music::{Features, MusicApi, Track, TrackId};
 
@@ -181,10 +180,9 @@ impl<O: Provenance> Order<O> {
         }
     }
 
-    /// Whether the repeat mode leaves room for similar songs. Repeating the whole queue does not,
-    /// since it would never loop back to its start with them behind it.
+    /// Whether the repeat mode leaves room for similar songs.
     pub fn suggestions_allowed(&self) -> bool {
-        self.repeat != Repeat::All
+        self.repeat.runs_out()
     }
 
     /// Whether similar songs follow the queue right now.

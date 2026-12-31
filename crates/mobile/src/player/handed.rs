@@ -110,6 +110,7 @@ pub(super) fn rows(order: &Order<Origin>, owned: impl Fn(&str) -> bool) -> Optio
         duration: order.current()?.duration,
         shuffle: Some(order.shuffle_mode()),
         repeat: Some(order.repeat()),
+        autoplay: Some(order.autoplay()),
         ..Snapshot::default()
     })
 }
@@ -217,6 +218,7 @@ impl Deck {
                 volume: 1.,
                 shuffle: Some(self.order.shuffle_mode()),
                 repeat: Some(self.order.repeat()),
+                autoplay: Some(self.order.autoplay()),
                 stamp: Some(SystemTime::now()),
                 ..state
             }),
@@ -466,6 +468,7 @@ impl Deck {
             Asked::Seek { position_ms } => Command::Seek(Duration::from_millis(position_ms)),
             Asked::Shuffle { on } => Command::Shuffle(on),
             Asked::Repeat { repeat } => Command::Repeat(repeated(sonora::repeat_here(repeat))),
+            Asked::Autoplay { on } => Command::Autoplay(on),
             Asked::Jump { place, track, uid } => {
                 Command::Jump(self.occurrence(place, &track, uid)?)
             }
