@@ -39,7 +39,7 @@ pub use wire::{
 };
 
 /// The official server.
-pub const OFFICIAL: &str = "https://dev.sono.rs";
+pub const OFFICIAL: &str = "https://sono.rs";
 /// The folder the sign-in is kept in, among those of the providers.
 const FOLDER: &str = "sonora";
 /// How long a request waits for its answer.
