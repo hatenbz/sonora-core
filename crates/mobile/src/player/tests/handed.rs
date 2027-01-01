@@ -84,6 +84,24 @@ async fn a_queue_that_was_kept_without_covers_gets_them_after_a_restart() {
     assert!(known[0].cover.is_some());
 }
 
+/// Two servers of the listener may count their songs alike.
+#[tokio::test]
+async fn a_song_of_another_account_keeps_what_it_is_when_covers_arrive() {
+    let mut rig = Rig::new();
+    rig.sign_in("two", Features::default());
+    rig.album(&["a", "b"], 0)
+        .send(queued("two", &["b"], QueuePlacement::End));
+    let dressed = |id: &str| music::Track {
+        cover: Some("https://own.server".into()),
+        ..song(id)
+    };
+    let songs = ["a", "b"].map(|id| (id.to_owned(), dressed(id)));
+    rig.send(Command::Dressed("one".into(), songs.into()));
+    let order = &rig.deck.order;
+    assert!(order.current().unwrap().cover.is_some());
+    assert!(order.upcoming().all(|track| track.cover.is_none()));
+}
+
 #[tokio::test]
 async fn songs_an_older_app_sends_play_from_the_chosen_one() {
     let mut phone = Phone::new().await;

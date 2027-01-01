@@ -1,7 +1,7 @@
 //! The player as the listener's devices pass it on: what they are told of the one here, and how one that
 //! was handed over goes on here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use account::connect as sonora;
@@ -23,6 +23,9 @@ use crate::session::Signed;
 const LOOSE_LIMIT: usize = 500;
 /// How long an account may take to open before the songs of a queue are not read from it.
 const OPEN_PATIENCE: Duration = Duration::from_secs(20);
+/// How many songs of a restored queue are asked for their covers, since a song may have none on its server
+/// and would be asked for at every launch.
+const DRESSED: usize = 100;
 
 /// What the app calls the list of the saved songs.
 const SAVED: &str = "songs";
@@ -438,7 +441,7 @@ impl Deck {
                 && let Some(dressed) = dress(&accounts, &slug, &bare).await
             {
                 songs.extend(dressed.clone());
-                commands.send(Command::Dressed(dressed)).ok();
+                commands.send(Command::Dressed(slug.clone(), dressed)).ok();
             }
             if whole {
                 return;
@@ -557,16 +560,26 @@ impl Deck {
         tracks
     }
 
-    /// Reads the covers the queue of the last launch lacks. It may have come from another device and been
-    /// written down before they were here.
+    /// Reads the covers the queue of the last launch lacks around its current song. It may have come from
+    /// another device and been written down before they were here.
     pub(super) fn dress_queue(&self, slug: &str) {
-        let order = &self.order;
-        let past = order.past_uids().zip(order.past());
-        let current = order.current_uid().zip(order.current());
-        let coming = order.upcoming_uids().zip(order.upcoming());
-        let songs = past.chain(current).chain(coming);
-        let own = songs.filter(|(uid, _)| self.owner(uid) == slug);
-        self.ask_covers(slug, bare(own.map(|(_, track)| track)));
+        let own = entries(&self.order).filter(|(uid, _)| self.owner(uid) == slug);
+        let mut bare = bare(own.map(|(_, track)| track));
+        bare.truncate(DRESSED);
+        self.ask_covers(slug, bare);
+    }
+
+    /// Puts the `songs` the account `slug` was asked for into the queue. Another account may have a song of
+    /// its own under the same id, and that one stays.
+    pub(super) fn dress(&mut self, slug: &str, songs: &HashMap<String, Track>) {
+        let foreign: HashSet<_> = entries(&self.order)
+            .filter(|(uid, _)| self.owner(uid) != slug)
+            .filter_map(|(_, track)| track.id.clone())
+            .collect();
+        self.order.refresh(|id| {
+            let own = !foreign.contains(id);
+            own.then(|| songs.get(id.provider()?)).flatten()
+        });
     }
 
     /// Reads the songs `bare` and puts them into the queue once they are here.
@@ -578,7 +591,7 @@ impl Deck {
         let slug = slug.to_owned();
         tokio::spawn(async move {
             if let Some(dressed) = dress(&accounts, &slug, &bare).await {
-                commands.send(Command::Dressed(dressed)).ok();
+                commands.send(Command::Dressed(slug, dressed)).ok();
             }
         });
     }
@@ -610,13 +623,24 @@ impl Deck {
     }
 }
 
+/// The songs of a queue with their uids, from the current one on and the played ones last.
+fn entries(order: &Order<Origin>) -> impl Iterator<Item = (&str, &Track)> {
+    let current = order.current_uid().zip(order.current());
+    let coming = order.upcoming_uids().zip(order.upcoming());
+    let past = order.past_uids().zip(order.past());
+    current.into_iter().chain(coming).chain(past)
+}
+
 /// The ids of the songs of `tracks` without a cover. No device is told the covers of a listener's own server,
-/// so those are asked for there.
+/// so those are asked for there, each one once.
 fn bare<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> Vec<String> {
+    let mut seen = HashSet::new();
     tracks
         .into_iter()
         .filter(|track| track.cover.is_none())
-        .filter_map(|track| track.provider_id().map(str::to_owned))
+        .filter_map(Track::provider_id)
+        .filter(|id| seen.insert(*id))
+        .map(str::to_owned)
         .collect()
 }
 

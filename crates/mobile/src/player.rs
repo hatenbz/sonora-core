@@ -332,7 +332,7 @@ pub(crate) enum Command {
     /// What a queue that was handed over lacked was read.
     Filled(u64, Box<handed::Filled>),
     /// Songs of the queue as their provider has them, by its ids.
-    Dressed(HashMap<String, music::Track>),
+    Dressed(String, HashMap<String, music::Track>),
     /// What another device of the listener asks of the player here.
     Asked(account::Order),
     /// Fetches a song another device plays, so it starts at once when the listener goes on with it.
@@ -1107,9 +1107,7 @@ impl Deck {
             Command::Receive(handed) => self.receive(*handed),
             Command::Found(number, handed) => self.found(number, handed),
             Command::Filled(number, filled) => self.filled(number, *filled),
-            Command::Dressed(songs) => {
-                self.order.refresh(|id| songs.get(id.provider()?));
-            }
+            Command::Dressed(slug, songs) => self.dress(&slug, &songs),
             // it was put in the player's own terms already
             Command::Asked(_) => {}
             Command::Warm { slug, id } => self.warm(&slug, &id),
