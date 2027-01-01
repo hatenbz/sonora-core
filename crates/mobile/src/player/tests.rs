@@ -198,7 +198,10 @@ impl MusicApi for NoCatalogue {
         unreachable!()
     }
     async fn track(&self, id: &str) -> Result<music::Track> {
-        Ok(song(id))
+        Ok(music::Track {
+            cover: Some(format!("https://own.server/{id}").into()),
+            ..song(id)
+        })
     }
     async fn credits(&self, _: &str) -> Result<Vec<music::Credit>> {
         unreachable!()
