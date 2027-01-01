@@ -331,6 +331,10 @@ pub struct TrackMeta {
     /// The MusicBrainz release the file's tags name. Left out of a stored row when unknown.
     #[serde(skip_serializing_if = "MusicBrainzRelease::is_empty")]
     pub musicbrainz: MusicBrainzRelease,
+    /// The other ids a favorite was made under. YouTube Music lists a liked video as the song it
+    /// is of, and the video still counts as liked. Left out of a stored row when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<TrackId>,
 }
 
 /// The MusicBrainz release and release group a track's tags name, each empty when they name
@@ -362,6 +366,7 @@ static NO_META: TrackMeta = TrackMeta {
         release: String::new(),
         group: String::new(),
     },
+    aliases: Vec::new(),
 };
 
 impl TrackMeta {
@@ -427,6 +432,11 @@ impl<'de> Deserialize<'de> for Meta {
 }
 
 impl Track {
+    /// Whether the track goes by `id`, as its own id or as one its favorite was made under.
+    pub fn goes_by(&self, id: &TrackId) -> bool {
+        self.id.as_ref() == Some(id) || self.meta.aliases.contains(id)
+    }
+
     /// The id the signed-in provider knows the song by, or `None` for a file or a station.
     pub fn provider_id(&self) -> Option<&str> {
         self.id.as_ref().and_then(TrackId::provider)
@@ -1681,6 +1691,7 @@ mod tests {
                 work: None,
                 ai: false,
                 musicbrainz: MusicBrainzRelease::default(),
+                aliases: Vec::new(),
             }
             .into(),
         }

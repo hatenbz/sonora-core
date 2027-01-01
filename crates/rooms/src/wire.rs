@@ -9,6 +9,7 @@ use music::{LONGEST_TRACK, Track, fitted, picture, stations};
 use serde::{Deserialize, Serialize};
 
 use crate::room::{UPCOMING, marked, shareable};
+use crate::seat::Token;
 
 /// The protocol this client speaks.
 pub const VERSION: u32 = 1;
@@ -35,7 +36,7 @@ impl Capability {
     }
 
     /// The name the wire goes by.
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::CrossProvider => "cross-provider",
         }
@@ -63,6 +64,7 @@ pub enum Request {
         image: Option<String>,
         provider: String,
         features: Vec<String>,
+        token: Token,
     },
     /// Joins the session `code` names. This client keeps the provider it listens on where every
     /// member can find the others' songs, else it joins on the session's own, which has to be
@@ -76,6 +78,12 @@ pub enum Request {
         /// The provider this client listens on, which the others see beside its face.
         provider: Option<String>,
         features: Vec<String>,
+        /// The one the listener's place in the session already goes by takes that place over.
+        token: Token,
+        /// The member this client was, when it only comes back after a dropped connection. The
+        /// server then answers [`Reason::Moved`] if another device has the place by now.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        was: Option<String>,
     },
     /// What plays here now. `seq` counts this client's own states, which the server echoes.
     State { state: Box<Shared>, seq: u64 },
@@ -150,15 +158,7 @@ impl Reply {
             Self::State { state, .. } => (None, Some(state)),
             _ => (None, None),
         };
-        for member in members.into_iter().flatten() {
-            fitted::name(&mut member.name);
-            member.image.take_if(|image| !picture::accepts(image));
-            member
-                .image
-                .as_deref()
-                .into_iter()
-                .for_each(picture::distrust);
-        }
+        members.into_iter().flatten().for_each(Member::vet);
         let Some(state) = state else {
             return self;
         };
@@ -182,7 +182,7 @@ impl Reply {
 }
 
 /// Why the server turned a request down.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
     NotFound,
@@ -195,13 +195,15 @@ pub enum Reason {
     Version,
     /// The session asks something of its members this app did not list among its features.
     Unsupported,
+    /// Another of the listener's devices has their place in the session now.
+    Moved,
     Invalid,
     #[serde(other)]
     Unknown,
 }
 
 /// A person in a session, as the server lists them.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Member {
     pub id: String,
     pub name: String,
@@ -218,6 +220,16 @@ pub struct Member {
 }
 
 impl Member {
+    /// Leaves out a picture this app must not open, and cuts a name that is far too long.
+    pub(crate) fn vet(&mut self) {
+        fitted::name(&mut self.name);
+        self.image.take_if(|image| !picture::accepts(image));
+        self.image
+            .as_deref()
+            .into_iter()
+            .for_each(picture::distrust);
+    }
+
     /// Whether their app can do `capability`.
     pub fn can(&self, capability: Capability) -> bool {
         self.features

@@ -1000,6 +1000,7 @@ impl Worker {
         let mine = self.session.device_id();
         let known = |id: &str, info: &DeviceInfo| Device {
             id: id.to_owned(),
+            unit: None,
             name: info.name.clone(),
             kind: kind(info),
             volume: info.volume as f32 / u16::MAX as f32,
@@ -1051,6 +1052,7 @@ impl Worker {
                             Some(options.is_some_and(|options| options.repeating_context)),
                         ),
                         volume: info.volume as f32 / u16::MAX as f32,
+                        autoplay: None,
                         context: collection(&state.context_uri),
                         index: state
                             .index

@@ -694,9 +694,7 @@ impl Sonora {
 
     /// Takes in what the page posted to its `sonora` message handler.
     pub fn web_player_said(&self, message: String) {
-        if let Some(command) = BRIDGE.heard(&message) {
-            self.player.send(command);
-        }
+        self.player.said(BRIDGE.heard(&message));
     }
 
     /// Records that the page could not load or its process died. Not for a page the core closed.

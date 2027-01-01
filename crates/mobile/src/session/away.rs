@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use logic::session::{BACKOFF, HEARTBEAT, PROBE};
 use music::{MusicProvider, ProviderSession, SignInFailure, SignInProblem, credentials};
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use super::{Account, Accounts, Signed, explained, held, problem};
@@ -16,6 +17,17 @@ const FILE: &str = "account.json";
 
 /// How long a service may take to bring a session back. The providers wait without a limit.
 const PATIENCE: Duration = Duration::from_secs(30);
+
+/// What is kept of an account for a launch that cannot ask its service.
+#[derive(Serialize, Deserialize)]
+struct Remembered {
+    #[serde(flatten)]
+    account: Account,
+    /// What it goes by among the listener's devices. Nothing in a file of an older version, whose page of the
+    /// listener names it where there is one.
+    #[serde(default)]
+    key: Option<String>,
+}
 
 /// Hears of accounts that changed without the listener doing anything. Called from a background
 /// thread.
@@ -57,11 +69,22 @@ impl Accounts {
         for provider in self.providers() {
             if provider.stored() || provider.stored_guest() {
                 let slug = provider.slug().to_owned();
-                held(&self.away).insert(slug.clone(), self.known_account(provider.as_ref()));
+                self.keep_away(provider.as_ref());
                 held(&self.opening).insert(slug);
             }
         }
         self.changed();
+    }
+
+    /// Lists the account of `provider` as away, going by what was written down of it.
+    fn keep_away(&self, provider: &dyn MusicProvider) -> Account {
+        let slug = provider.slug();
+        let account = self.known_account(provider);
+        held(&self.away).insert(slug.to_owned(), account.clone());
+        if let Some(key) = self.known_key(slug) {
+            held(&self.keys).insert(slug.to_owned(), key);
+        }
+        account
     }
 
     /// Whether the first try to open the account `slug` is still under way.
@@ -139,8 +162,7 @@ impl Accounts {
             held(&self.away).remove(slug);
             return Err(error);
         }
-        let account = self.known_account(provider);
-        held(&self.away).insert(slug.to_owned(), account.clone());
+        let account = self.keep_away(provider);
         self.changed();
         Ok(Some(account))
     }
@@ -287,9 +309,13 @@ impl Accounts {
     }
 
     /// Keeps what an account is called for a launch that cannot ask its service.
-    pub(super) fn remember_account(&self, account: &Account) {
+    pub(super) fn remember_account(&self, account: &Account, key: &str) {
         let Some(folder) = self.folder else { return };
-        let written = serde_json::to_vec(account)
+        let remembered = Remembered {
+            account: account.clone(),
+            key: Some(key.to_owned()),
+        };
+        let written = serde_json::to_vec(&remembered)
             .map_err(anyhow::Error::from)
             .and_then(|bytes| credentials::write(&folder(&account.slug).join(FILE), &bytes));
         if let Err(error) = written {
@@ -306,13 +332,21 @@ impl Accounts {
         }
     }
 
+    fn remembered(&self, slug: &str) -> Option<Remembered> {
+        let bytes = std::fs::read(self.folder?(slug).join(FILE)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// What the account `slug` goes by among the listener's devices, as far as it was written down.
+    fn known_key(&self, slug: &str) -> Option<String> {
+        let Remembered { account, key } = self.remembered(slug)?;
+        key.or_else(|| Some(account.page?.id))
+    }
+
     /// The account of `provider` as it was last known, marked as away. One kept by an app that
     /// wrote no name yet goes by its service.
     pub(super) fn known_account(&self, provider: &dyn MusicProvider) -> Account {
-        let kept = self
-            .folder
-            .and_then(|folder| std::fs::read(folder(provider.slug()).join(FILE)).ok())
-            .and_then(|bytes| serde_json::from_slice::<Account>(&bytes).ok());
+        let kept = self.remembered(provider.slug()).map(|kept| kept.account);
         let account = kept.unwrap_or_else(|| Account {
             slug: provider.slug().to_owned(),
             kind: provider.kind().to_owned(),

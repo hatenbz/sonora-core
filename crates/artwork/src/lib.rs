@@ -1,6 +1,9 @@
 //! Cover art for a track whose own art cannot be handed to someone else, such as a local file:
 //! a lookup in public catalogues by the MusicBrainz release its tags name or by name, or an
-//! upload to a temporary public host. Discord's rich presence is what asks for it.
+//! upload to a temporary public host. Discord's rich presence is what asks for it. [`charts`] has
+//! covers for a listener who has none yet.
+
+pub mod charts;
 
 use std::time::Duration;
 

@@ -27,9 +27,12 @@ pub(crate) type Calls = Arc<Mutex<Vec<String>>>;
 
 mod denied;
 mod devices;
+mod far;
 mod foresight;
+mod handed;
 mod listening;
 mod passing;
+mod place;
 mod reports;
 mod sleep;
 
@@ -45,7 +48,8 @@ impl music::Player for FakeEngine {
     fn load(&self, id: &TrackId, at: Duration, seamless: bool) -> Result<()> {
         assert!(!id.to_string().starts_with(BROKEN), "broken on purpose");
         let how = if seamless { "segue" } else { "load" };
-        self.note(match at.as_millis() {
+        // the clock is a real one, and a song plays for a few milliseconds during a test
+        self.note(match at.as_millis() / 100 * 100 {
             0 => format!("{how} {id}"),
             at => format!("{how} {id} @{at}"),
         });
@@ -193,8 +197,11 @@ impl MusicApi for NoCatalogue {
     async fn set_track_saved(&self, _: &str, _: bool) -> Result<()> {
         unreachable!()
     }
-    async fn track(&self, _: &str) -> Result<music::Track> {
-        unreachable!()
+    async fn track(&self, id: &str) -> Result<music::Track> {
+        Ok(music::Track {
+            cover: Some(format!("https://own.server/{id}").into()),
+            ..song(id)
+        })
     }
     async fn credits(&self, _: &str) -> Result<Vec<music::Credit>> {
         unreachable!()
@@ -239,7 +246,7 @@ impl MusicApi for NoCatalogue {
         unreachable!()
     }
     async fn album_tracks(&self, _: &str) -> Result<Vec<music::Track>> {
-        unreachable!()
+        Ok(songs(&["a", "b", "c", "d", "e"]))
     }
     async fn playlist(&self, _: &str) -> Result<music::PlaylistDetail> {
         let answer = self
@@ -265,6 +272,7 @@ impl MusicApi for NoCatalogue {
 #[derive(Default)]
 struct Told {
     playbacks: Mutex<Vec<Playback>>,
+    queues: Mutex<Vec<Queue>>,
     progress: Mutex<Vec<u64>>,
     problems: Mutex<Vec<Problem>>,
     notices: Mutex<Vec<PlayerNotice>>,
@@ -279,7 +287,9 @@ impl Listener for Told {
     fn progress(&self, position_ms: u64, _duration_ms: u64) {
         self.progress.lock().unwrap().push(position_ms);
     }
-    fn queue(&self, _queue: Queue) {}
+    fn queue(&self, queue: Queue) {
+        self.queues.lock().unwrap().push(queue);
+    }
     fn problem(&self, problem: Problem) {
         self.problems.lock().unwrap().push(problem);
     }
@@ -479,6 +489,8 @@ impl Rig {
             ),
             Outward {
                 listener: told.clone(),
+                teller: Arc::new(|_| {}),
+                seats: Arc::new(|_| {}),
                 shown: Arc::default(),
                 commands,
             },
@@ -544,6 +556,18 @@ impl Rig {
         );
     }
 
+    /// What stands between this deck and the app, with what it has to say to other devices.
+    fn stage(&self, outbox: Arc<super::far::Outbox>) -> Arc<super::far::Stage> {
+        super::far::Stage::new(
+            tokio::runtime::Handle::current(),
+            (self.told.clone(), outbox),
+            self.deck.shown.clone(),
+            self.deck.commands.clone(),
+            Arc::default(),
+            self.deck.accounts.clone(),
+        )
+    }
+
     /// The way in to this deck, whose commands wait until the test carries them out.
     fn handle(&self) -> Handle {
         Handle {
@@ -553,6 +577,7 @@ impl Rig {
             taps: Arc::default(),
             accounts: self.deck.accounts.clone(),
             stock: self.stock.clone(),
+            stage: self.stage(super::far::Outbox::new().0),
         }
     }
 
@@ -2095,6 +2120,30 @@ async fn a_seek_while_paused_holds_and_past_the_end_stops_there() {
 }
 
 #[tokio::test]
+async fn a_pause_answered_late_does_not_undo_a_seek() {
+    let paused = |at| PlaybackEvent::Paused {
+        id: Some("a".into()),
+        at: Duration::from_secs(at),
+    };
+    let seek = || Command::Seek(Duration::from_secs(90));
+    for commands in [[Command::Pause, seek()], [seek(), Command::Pause]] {
+        let mut rig = Rig::new();
+        rig.album(&["a"], 0).reaches(20);
+        for command in commands {
+            rig.send(command);
+        }
+        rig.event(paused(20));
+        assert_eq!(
+            (rig.deck.status, rig.deck.now()),
+            (Status::Paused, Duration::from_secs(90))
+        );
+        // one that comes by itself later is about where the song is
+        rig.event(paused(40));
+        assert_eq!(rig.deck.now(), Duration::from_secs(40));
+    }
+}
+
+#[tokio::test]
 async fn a_report_about_something_else_carries_the_position_of_that_moment() {
     let mut rig = Rig::new();
     rig.album(&["a", "b"], 0).reaches(30);
@@ -2145,6 +2194,23 @@ async fn a_new_session_of_the_account_gets_a_new_engine() {
     rig.calls();
     rig.send(Command::Next);
     assert_eq!(rig.calls(), "stop, start, load b");
+}
+
+/// The engine keeps what it fetched ahead and what was refused, so a new one starts over.
+#[tokio::test]
+async fn a_song_of_another_device_is_fetched_by_the_engine_of_the_new_session() {
+    let warm = || Command::Warm {
+        slug: "one".into(),
+        id: TrackId::from("x"),
+    };
+    let mut rig = Rig::new();
+    rig.album(&["a", "b"], 0).send(Command::Pause);
+    rig.calls();
+    rig.send(warm());
+    assert_eq!(rig.calls(), "fetch x");
+    rig.sign_in("one", Features::default());
+    rig.send(warm());
+    assert_eq!(rig.calls(), "stop, start, fetch x");
 }
 
 #[tokio::test]
@@ -2286,9 +2352,8 @@ async fn the_history_notes_each_play_once_and_outlives_a_restart() {
     assert_eq!(names(&again), ["b", "a"], "another profile keeps its own");
     again.remove("one:ada", "b");
     assert_eq!(names(&again), ["a"]);
-    again.leave("one");
     again.settle();
-    assert_eq!(names(&open()), ["a"], "a sign-out keeps the plays");
+    assert_eq!(names(&open()), ["a"]);
 }
 
 #[tokio::test]

@@ -1,0 +1,31 @@
+[package]
+name = "account"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+archive.workspace = true
+gethostname.workspace = true
+getrandom.workspace = true
+log.workspace = true
+music.workspace = true
+percent-encoding.workspace = true
+reqwest.workspace = true
+rooms.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tls.workspace = true
+tokio.workspace = true
+wire.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true
+storage.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

@@ -472,6 +472,18 @@ impl PlaybackEvents for Events {
     }
 }
 
+/// Whether a load failed for a reason that stays until the listener changes something about the
+/// account. The network, a provider that is busy and anything unknown may be over the next time.
+fn stands<F: Fetch>(fetch: &F, error: &anyhow::Error) -> bool {
+    let cause = Unplayable::of(error);
+    error.is::<music::Unsubscribed>()
+        || fetch.gated(error)
+        || matches!(
+            cause,
+            Unplayable::Unverified | Unplayable::ExplicitBlocked { .. }
+        )
+}
+
 /// Cancels a fetch or download watch when the engine stops waiting for it.
 type AbortOnDrop = DropGuard<tokio::task::AbortHandle, fn(tokio::task::AbortHandle)>;
 
@@ -622,6 +634,9 @@ async fn engine_loop<F: Fetch>(
     let mut ahead: Option<(TrackId, F::Loaded)> = None;
     let mut preloading: Option<Preload> = None;
     let mut preload_sequence = 0u64;
+    // the last track whose preload was refused for good. The app may ask for it again and again,
+    // as with one another device plays, and only a load is worth another answer.
+    let mut refused: Option<TrackId> = None;
     // the track the audio thread is decoding, as far as the engine knows: set by a load, then
     // moved on by the audio thread's own word when a track runs out
     let mut current: Option<TrackId> = None;
@@ -699,6 +714,7 @@ async fn engine_loop<F: Fetch>(
                         jobs.send(Job::Stop).ok();
                         watching = None;
                         current = Some(id.clone());
+                        refused.take_if(|refused| *refused == id);
                         let position = at.unwrap_or_default();
                         hold = position;
                         wanted = play;
@@ -736,7 +752,11 @@ async fn engine_loop<F: Fetch>(
                         }
                     }
                     Command::Preload { id, segue } => {
-                        if current.is_none() || current.as_ref() == Some(&id) {
+                        // a segue has nothing to join before the first track
+                        if (segue && current.is_none()) || current.as_ref() == Some(&id) {
+                            continue;
+                        }
+                        if refused.as_ref() == Some(&id) {
                             continue;
                         }
                         discard_spoiled(fetch.as_ref(), &mut ahead);
@@ -835,6 +855,7 @@ async fn engine_loop<F: Fetch>(
                             inflight = None;
                             ahead = None;
                             preloading = None;
+                            refused = None;
                             segued = None;
                             waiting = None;
                             jobs.send(Job::Unqueue).ok();
@@ -892,6 +913,8 @@ async fn engine_loop<F: Fetch>(
                                 },
                             };
                             events.send(refusal).ok();
+                        } else if stands(fetch.as_ref(), &error) {
+                            refused = Some(id);
                         }
                         continue;
                     }
@@ -1934,7 +1957,15 @@ mod tests {
     #[derive(Clone, Default)]
     struct Clips {
         loads: Arc<Loads>,
+        fails: Arc<Mutex<Option<Failure>>>,
         opened: Arc<Mutex<Vec<(TrackId, usize)>>>,
+    }
+
+    /// Why every fetch of [`Clips`] fails for now.
+    #[derive(Clone, Copy)]
+    enum Failure {
+        Gated,
+        Offline,
     }
 
     #[derive(Clone)]
@@ -1956,7 +1987,18 @@ mod tests {
             let mut loads = self.loads.lock().unwrap();
             loads.push((id.clone(), spoiled.clone()));
             let load = loads.iter().filter(|(loaded, _)| loaded == id).count();
-            Ok(Clip { load, spoiled })
+            match *self.fails.lock().unwrap() {
+                Some(Failure::Gated) => {
+                    let gated = music::SignInFailure(music::SignInProblem::Credentials);
+                    Err(anyhow::Error::new(gated).context("the account may not play it"))
+                }
+                Some(Failure::Offline) => Err(anyhow::anyhow!("no route to the host")),
+                None => Ok(Clip { load, spoiled }),
+            }
+        }
+
+        fn gated(&self, error: &anyhow::Error) -> bool {
+            error.is::<music::SignInFailure>()
         }
 
         fn spoiled(&self, clip: &Clip) -> bool {
@@ -1991,6 +2033,11 @@ mod tests {
                 .filter(|(loaded, _)| loaded == id)
                 .map(|(_, load)| *load)
                 .collect()
+        }
+
+        /// Has every fetch from now on fail with `failure`, or succeed without one.
+        fn fail(&self, failure: Option<Failure>) {
+            *self.fails.lock().unwrap() = failure;
         }
 
         /// Breaks the last load of track `id`.
@@ -2090,6 +2137,64 @@ mod tests {
             fetch.loads_of(&two) == 2
         })
         .await;
+    }
+
+    /// A track may be fetched ahead before anything was played, as one another device plays.
+    #[tokio::test]
+    async fn a_preload_before_the_first_track_is_what_plays() {
+        let fetch = Clips::default();
+        let (player, _events) = start(fetch.clone(), config());
+        let (one, two) = (TrackId::from("one"), TrackId::from("two"));
+        player.preload(&one, false).unwrap();
+        fetch.fetched(&one, 1).await;
+        player.load_paused_at(&one, Duration::ZERO).unwrap();
+        player.preload(&two, false).unwrap();
+        fetch.fetched(&two, 1).await;
+        assert_eq!(fetch.loads_of(&one), 1);
+    }
+
+    /// A track that was refused is not fetched ahead again, however often it is asked for. A load
+    /// of it still asks, and so does a new engine, which a new sign-in brings.
+    #[tokio::test]
+    async fn a_refused_preload_is_not_repeated() {
+        let fetch = Clips::default();
+        fetch.fail(Some(Failure::Gated));
+        let (player, mut events) = start(fetch.clone(), config());
+        let (one, two) = (TrackId::from("one"), TrackId::from("two"));
+        player.preload(&one, false).unwrap();
+        fetch.fetched(&one, 1).await;
+        player.preload(&one, false).unwrap();
+        // another preload would cancel a second fetch before it is counted
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fetch.loads_of(&one), 1);
+        player.preload(&two, false).unwrap();
+        fetch.fetched(&two, 1).await;
+
+        player.load_paused_at(&two, Duration::ZERO).unwrap();
+        until(&mut events, |event| matches!(event, PlaybackEvent::Gated)).await;
+        assert_eq!(fetch.loads_of(&two), 2);
+
+        let (renewed, _events) = start(fetch.clone(), config());
+        renewed.preload(&two, false).unwrap();
+        fetch.fetched(&two, 3).await;
+    }
+
+    /// A track that could not be fetched ahead for a reason that may pass is fetched the next time.
+    #[tokio::test]
+    async fn a_preload_that_failed_on_the_way_is_repeated() {
+        let fetch = Clips::default();
+        fetch.fail(Some(Failure::Offline));
+        let (player, _events) = start(fetch.clone(), config());
+        let one = TrackId::from("one");
+        player.preload(&one, false).unwrap();
+        fetch.fetched(&one, 1).await;
+        fetch.fail(None);
+        player.preload(&one, false).unwrap();
+        fetch.fetched(&one, 2).await;
+        player.preload(&one, false).unwrap();
+        player.load_paused_at(&one, Duration::ZERO).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(fetch.loads_of(&one), 2);
     }
 
     /// A track lined up for a gapless join that broke before the join is not joined. The track

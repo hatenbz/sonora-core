@@ -10,6 +10,7 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/sonorahq/sonora-core"
 
 [workspace.dependencies]
+account = { path = "crates/account" }
 aes = "0.9"
 ctr = "0.10"
 agent = { path = "crates/agent" }
@@ -36,6 +37,7 @@ subsonic = { path = "crates/subsonic" }
 tidal = { path = "crates/tidal" }
 tls = { path = "crates/tls" }
 widevine = { path = "crates/widevine" }
+wire = { path = "crates/wire" }
 youtube = { path = "crates/youtube" }
 
 alsa = "0.11"
@@ -54,6 +56,7 @@ dirs = "7"
 deunicode = "1.6"
 encoding_rs = "0.8"
 fastrand = "2.5"
+getrandom = "0.4"
 hyper = { version = "1", default-features = false }
 futures = "0.3"
 gethostname = "1.1"

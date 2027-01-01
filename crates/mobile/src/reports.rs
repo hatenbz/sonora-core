@@ -62,6 +62,8 @@ struct Heard {
     at: SystemTime,
     /// Whether it was last reported as playing or as paused.
     playing: Option<bool>,
+    /// Whether it loads again since then, which held its position up.
+    held_up: bool,
     /// When the provider last heard of it.
     told: Instant,
     /// Whether the provider was told that it counts as a listen.
@@ -188,8 +190,8 @@ impl Reports {
     }
 
     /// Notes that a song is heard. The one already noted goes on, so a pause does not make another
-    /// play of it.
-    pub fn begin(&mut self, slug: &str, signed: &Signed, track: &Track) {
+    /// play of it. `began` is when the history says the play began, in milliseconds since 1970.
+    pub fn begin(&mut self, slug: &str, signed: &Signed, track: &Track, began: Option<i64>) {
         let Some(id) = track.provider_id() else {
             return;
         };
@@ -200,7 +202,10 @@ impl Reports {
         {
             return;
         }
-        let at = SystemTime::now();
+        let at = began.and_then(|began| u64::try_from(began).ok());
+        let at = at.map_or_else(SystemTime::now, |began| {
+            SystemTime::UNIX_EPOCH + Duration::from_millis(began)
+        });
         self.heard = Some(Heard {
             slug: slug.to_owned(),
             id: id.to_owned(),
@@ -208,6 +213,7 @@ impl Reports {
             play: listen(track, at, source(track, signed)),
             at,
             playing: None,
+            held_up: false,
             told: Instant::now(),
             counted: false,
             sent: HashSet::new(),
@@ -223,10 +229,15 @@ impl Reports {
         position: Duration,
         listened: Duration,
     ) {
-        let (Some(heard), Some(playing)) = (&mut self.heard, playing) else {
+        let Some(heard) = &mut self.heard else {
             return;
         };
-        if heard.playing != Some(playing) || jumped {
+        let Some(playing) = playing else {
+            heard.held_up = true;
+            return;
+        };
+        let held_up = std::mem::take(&mut heard.held_up) && playing;
+        if heard.playing != Some(playing) || jumped || held_up {
             heard.playing = Some(playing);
             self.report(
                 if playing {
@@ -243,6 +254,12 @@ impl Reports {
         if playing {
             self.count(listened);
         }
+    }
+
+    /// Whether `listened` is enough of the play under way for a listen.
+    pub fn earned(&self, listened: Duration) -> bool {
+        let play = self.heard.as_ref().and_then(|heard| heard.play.as_ref());
+        play.is_some_and(|play| play.earned(listened, self.judge.scrobblers.threshold()))
     }
 
     /// Hands the listen to whoever has not had it, once enough of the song was heard.
@@ -287,6 +304,11 @@ impl Reports {
             self.report(Report::Stopped, position);
         }
         self.heard = None;
+        self.hide();
+    }
+
+    /// Takes back what the services show.
+    fn hide(&mut self) {
         self.lines.values_mut().for_each(Line::hide);
     }
 
@@ -294,7 +316,7 @@ impl Reports {
     /// out.
     pub fn forget(&mut self, slug: &str) {
         if self.heard.take_if(|heard| heard.slug == slug).is_some() {
-            self.lines.values_mut().for_each(Line::hide);
+            self.hide();
         }
     }
 

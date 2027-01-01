@@ -10,6 +10,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use super::*;
 use crate::player::tests::NoCatalogue;
 
+mod logins;
 mod shown;
 mod slots;
 
@@ -33,7 +34,8 @@ fn spotify_at(port: u16) -> (Arc<Accounts>, std::path::PathBuf) {
         client_id: "client".into(),
         redirect_uri: format!("http://127.0.0.1:{port}/login"),
         cache_dir: folder.clone(),
-    });
+    })
+    .without_browser();
     let lyrics = Arc::new(provider.lyrics());
     (
         Arc::new(Accounts::with(
@@ -46,8 +48,7 @@ fn spotify_at(port: u16) -> (Arc<Accounts>, std::path::PathBuf) {
     )
 }
 
-/// The provider also starts the system browser here, and that process holds the port for the
-/// instant between its fork and its exec. The phone has no such program to start.
+/// Gives a sign-in that ended a moment to let go of the port.
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 }
@@ -415,7 +416,7 @@ async fn each_profile_has_plays_of_its_own_and_the_first_one_takes_the_old() {
         name: name.into(),
         ..Default::default()
     };
-    history.note("scripted", track("before the update"));
+    history.note("scripted", track("before the update"), None);
 
     let service = Scripted::new([Reply::Session, Reply::Session, Reply::Offline]);
     let accounts = Accounts::of(vec![service.clone()]);
@@ -428,7 +429,11 @@ async fn each_profile_has_plays_of_its_own_and_the_first_one_takes_the_old() {
 
     *service.who.lock().unwrap() = Some("bob");
     accounts.restore("scripted").await.unwrap();
-    history.note(&accounts.scope("scripted").unwrap(), track("bob's own"));
+    history.note(
+        &accounts.scope("scripted").unwrap(),
+        track("bob's own"),
+        None,
+    );
     assert_eq!(history.names("scripted:ada"), ["before the update"]);
     assert_eq!(history.names("scripted:bob"), ["bob's own"]);
 

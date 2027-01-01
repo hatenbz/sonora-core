@@ -36,6 +36,7 @@ pub(crate) fn link() -> Arc<Connect> {
 pub(crate) fn phone() -> Device {
     Device {
         id: "phone".into(),
+        unit: None,
         name: "iPhone".into(),
         kind: DeviceKind::Phone,
         volume: 1.,
@@ -45,6 +46,7 @@ pub(crate) fn phone() -> Device {
 pub(crate) fn speaker() -> Device {
     Device {
         id: "speaker".into(),
+        unit: None,
         name: "Kitchen".into(),
         kind: DeviceKind::Speaker,
         volume: 1.,

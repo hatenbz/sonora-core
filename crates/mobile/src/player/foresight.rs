@@ -7,9 +7,11 @@
 
 use std::time::{Duration, Instant, SystemTime};
 
+use music::connect::Shuffle;
+
 use super::{
     Command, Handle, LONGEST_COUNT, Origin, Playback, Queue, QueuedAs, RESTART_AFTER, Repeat,
-    Shown, Sleep, SleepTimer, Status, Stock, millis,
+    Shown, Sleep, SleepTimer, Status, Stock, handed, millis, repeated,
 };
 use crate::models::Track;
 use crate::session::Accounts;
@@ -60,12 +62,12 @@ pub(super) fn restarts(at: Duration, opening: Duration, has_previous: bool) -> b
 }
 
 impl Playback {
-    fn wants_play(&self) -> bool {
+    pub(super) fn wants_play(&self) -> bool {
         matches!(self.status, Status::Playing | Status::Loading)
     }
 
     /// Counts the position on while it plays.
-    fn count(&mut self, elapsed: Duration) {
+    pub(super) fn count(&mut self, elapsed: Duration) {
         if self.status == Status::Playing {
             self.position_ms =
                 (self.position_ms + millis(elapsed.min(LONGEST_COUNT))).min(self.duration_ms);
@@ -114,6 +116,14 @@ impl Handle {
     /// it comes back in what the player tells from then on. What only the player can know, such as
     /// where a queue starts over, stays as it was until then.
     pub fn tap(&self, command: Command) -> Playback {
+        if self.passes_on(&command) {
+            return self.playback();
+        }
+        if self.stage.is_away() {
+            // it is about the phone, which nothing on the stage tells of
+            self.send_own(command);
+            return self.playback();
+        }
         let mut shown = self.shown();
         let ahead = shown.foreseen.take();
         let ahead = ahead.filter(|ahead| {
@@ -165,7 +175,7 @@ impl Handle {
             since: Instant::now(),
         });
         // Sent with the lock held, so that the player gets the taps in the order of their numbers.
-        self.send(Command::Tapped(playback.tap, Box::new(command)));
+        self.send_own(Command::Tapped(playback.tap, Box::new(command)));
         playback
     }
 
@@ -262,6 +272,35 @@ impl Handle {
                 index,
                 origin,
             } => return self.start(playback, slug, tracks, *index, origin, at),
+            Command::Receive(handed) => {
+                let state = &handed.state;
+                let row = state.track.as_ref();
+                let current = row.and_then(|row| handed.songs.get(&row.id));
+                let Some(current) = current.filter(|track| track.playable) else {
+                    return at;
+                };
+                let track = self.accounts.copier(&handed.slug).track(current);
+                let same = playback.track.as_ref().is_some_and(|shown| {
+                    (&shown.provider, &shown.id) == (&track.provider, &track.id)
+                });
+                match same {
+                    true if !playback.wants_play() => playback.status = Status::Loading,
+                    true => {}
+                    false => playback.turn(track),
+                }
+                if !state.playing {
+                    playback.status = Status::Paused;
+                }
+                playback.position_ms = millis(state.live_position());
+                playback.shuffle = (state.shuffle).map_or(playback.shuffle, Shuffle::shuffles);
+                playback.repeat = state.repeat.map_or(playback.repeat, repeated);
+                playback.has_previous = !state.previous.is_empty();
+                playback.has_next = !state.upcoming.is_empty() || playback.repeat == Repeat::All;
+                let context = state.context.as_ref();
+                playback.origin =
+                    context.map(|context| handed::called(context, state, Some(current), None));
+                return None;
+            }
             Command::PlayAny {
                 slug,
                 tracks,

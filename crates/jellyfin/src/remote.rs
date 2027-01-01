@@ -253,6 +253,7 @@ impl Session {
             .unwrap_or_else(|| client.clone());
         Device {
             id: self.id.clone(),
+            unit: self.device_id.clone(),
             name: match client.is_empty() || name == client {
                 true => name,
                 false => format!("{client} on {name}"),
@@ -299,6 +300,7 @@ impl Session {
                 .as_deref()
                 .map(|mode| (mode == "Shuffle").into()),
             repeat: self.play_state.repeat_mode.as_deref().map(repeat),
+            autoplay: None,
             stamp: Some(self.seen.unwrap_or_else(SystemTime::now)),
         })
     }
@@ -704,7 +706,9 @@ async fn control(client: &JellyfinClient, session: &str, command: Command) -> Re
         Command::Start(start) => {
             return play_on(client, session, &start.state, start.state.position).await;
         }
-        Command::SelectQueue(_) | Command::SetQueue { .. } => return Ok(()),
+        Command::Autoplay(_) | Command::SelectQueue(_) | Command::SetQueue { .. } => {
+            return Ok(());
+        }
     };
     client
         .request(Method::POST, &path, body)

@@ -70,6 +70,8 @@ struct Values {
     scrobbling: Scrobbling,
     #[serde(deserialize_with = "lenient")]
     sessions: Sessions,
+    #[serde(deserialize_with = "lenient")]
+    remote: Remote,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -283,6 +285,19 @@ impl Default for Sessions {
             official: true,
             server: String::new(),
         }
+    }
+}
+
+/// Sonora Remote, which shares one playback between the devices of a Sonora account.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Remote {
+    on: bool,
+}
+
+impl Default for Remote {
+    fn default() -> Self {
+        Self { on: true }
     }
 }
 
@@ -527,6 +542,15 @@ impl Settings {
 
     pub fn set_session_server(&self, address: String) {
         self.change(|values| values.sessions.server = address);
+    }
+
+    /// Whether the phone takes part in Sonora Remote.
+    pub fn remote(&self) -> bool {
+        self.read(|values| values.remote.on)
+    }
+
+    pub fn set_remote(&self, on: bool) {
+        self.change(|values| values.remote.on = on);
     }
 
     /// How much of a song has to play before the play is scrobbled.
@@ -1041,12 +1065,20 @@ fn stream(accounts: &Accounts, slug: &str) -> Option<StreamChoice> {
 }
 
 /// What a lyrics source is called on screen, where that is not its own name.
-fn source_title(name: &str) -> &str {
+pub(crate) fn source_title(name: &str) -> &str {
     match name {
         "Apple Music" => "lrc.red",
         "LrcLib" => "LRCLIB",
         _ => name,
     }
+}
+
+/// The own name of the lyrics source that is called `title` on screen.
+pub(crate) fn source_name(title: &str) -> &str {
+    let mut names = LYRICS_SOURCES.into_iter();
+    names
+        .find(|name| source_title(name) == title)
+        .unwrap_or(title)
 }
 
 /// The settings as the account on show has them. The conditions are those of the desktop app's

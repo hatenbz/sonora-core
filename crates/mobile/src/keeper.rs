@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
 
-use crate::covers::Covers;
+use crate::covers::{Covers, restored};
 use crate::guard::attempt;
 use crate::player::{Origin, Repeat};
 
@@ -139,7 +139,7 @@ impl Keeper {
             .inspect_err(|error| log::warn!("player: the kept queue is unreadable: {error}"))
             .unwrap_or_default();
         if let Some(left) = &mut kept.queue {
-            left.covers(|slug, cover| self.covers.restored(slug, cover));
+            left.covers(|slug, cover| restored(&self.covers, slug, cover));
         }
         kept
     }

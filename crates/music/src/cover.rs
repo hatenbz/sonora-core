@@ -1,6 +1,8 @@
 //! Turns a picture the listener picked into a playlist cover a provider accepts, and picks the
 //! size a cover server is asked for when a cover is drawn small.
 
+pub mod signed;
+
 use std::fmt;
 use std::io::{Cursor, Read as _};
 use std::path::Path;
@@ -25,6 +27,42 @@ const QUALITIES: [u8; 6] = [90, 82, 74, 66, 58, 50];
 /// and the server and the disk cache keep a handful of copies of each cover rather than one per
 /// size it was ever drawn at.
 const THUMBNAIL_SIDES: [u32; 10] = [64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048];
+
+/// The hosts the music services keep their covers on.
+const SERVICES: [&str; 10] = [
+    "coverartarchive.org",
+    "dzcdn.net",
+    "ggpht.com",
+    "googleusercontent.com",
+    "mzstatic.com",
+    "scdn.co",
+    "sndcdn.com",
+    "spotifycdn.com",
+    "tidal.com",
+    "ytimg.com",
+];
+
+/// Whether `cover` lies with a music service. Any other address can tell where the listener's own
+/// server is, or the listener themselves, so it never leaves the device for the Sonora account.
+pub fn is_public(cover: &str) -> bool {
+    host(cover).is_some_and(|host| {
+        SERVICES.iter().any(|service| {
+            host.strip_suffix(service)
+                .is_some_and(|before| before.is_empty() || before.ends_with('.'))
+        })
+    })
+}
+
+/// The host of an https address. One with a port, a sign-in or any other sign that a url could read
+/// differently has none.
+fn host(cover: &str) -> Option<&str> {
+    let host = cover
+        .strip_prefix("https://")?
+        .split(['/', '?', '#'])
+        .next()?;
+    let plain = |letter: char| matches!(letter, 'a'..='z' | '0'..='9' | '.' | '-');
+    host.chars().all(plain).then_some(host)
+}
 
 /// Why a file cannot become a cover. It travels in the `anyhow` chain, so a caller can tell
 /// the listener's file apart from a provider that refused.
@@ -147,5 +185,32 @@ fn squared(image: DynamicImage, side: u32) -> DynamicImage {
     match edge > side {
         true => rgb.resize_exact(side, side, FilterType::Lanczos3),
         false => rgb,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_covers_of_music_services_are_public() {
+        for cover in [
+            "https://i.scdn.co/image/1",
+            "https://resources.tidal.com/images/a/320x320.jpg",
+            "https://is1-ssl.mzstatic.com/image/thumb/1.jpg",
+        ] {
+            assert!(is_public(cover), "{cover}");
+        }
+        for cover in [
+            "file:///home/ada/1.jpg",
+            "http://127.0.0.1:8096/Items/1/Images/Primary",
+            "https://music.ada.example/rest/getCoverArt?id=1",
+            "https://100-64-0-1.a1.plex.direct:32400/photo",
+            "https://notscdn.co/1",
+            "https://ada.example?x=.scdn.co",
+            "https://ada.example@i.scdn.co/1",
+        ] {
+            assert!(!is_public(cover), "{cover}");
+        }
     }
 }

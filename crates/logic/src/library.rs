@@ -284,7 +284,7 @@ pub fn lay_over(
 ) {
     let arrival = undated.unwrap_or(Arrival::OldestFirst);
     for (id, edit) in edits {
-        let held = |track: &Track| track.id.as_ref() == Some(&id);
+        let held = |track: &Track| track.goes_by(&id);
         match (edit, tracks.iter().position(held), undated) {
             (Some(track), None, _) => arrival.admit(tracks, track),
             (Some(_), Some(at), Some(arrival)) => {
@@ -411,7 +411,8 @@ impl<T> Rows<T> {
 }
 
 impl<T> Rows<T> {
-    /// The first row whose id is `key`, found without walking the rows.
+    /// The first row whose id is `key`, or else the first that also goes by it, found without
+    /// walking the rows.
     pub fn find(&self, key: &T::Key) -> Option<&T>
     where
         T: Keyed,
@@ -421,7 +422,7 @@ impl<T> Rows<T> {
             .find(&self.rows, key)
     }
 
-    /// Whether a row's id is `key`.
+    /// Whether a row goes by `key`.
     pub fn holds(&self, key: &T::Key) -> bool
     where
         T: Keyed,
@@ -465,6 +466,11 @@ pub trait Keyed {
     type Key: ?Sized + Eq + Hash;
 
     fn key(&self) -> Option<&Self::Key>;
+
+    /// The other ids the row goes by.
+    fn aliases(&self) -> impl Iterator<Item = &Self::Key> {
+        std::iter::empty()
+    }
 }
 
 impl Keyed for Track {
@@ -472,6 +478,10 @@ impl Keyed for Track {
 
     fn key(&self) -> Option<&TrackId> {
         self.id.as_ref()
+    }
+
+    fn aliases(&self) -> impl Iterator<Item = &TrackId> {
+        self.meta.aliases.iter()
     }
 }
 
@@ -528,23 +538,29 @@ impl Hasher for Hashed {
 }
 
 impl Index {
-    /// Builds the index, keeping the first row for each ID.
+    /// Builds the index, keeping the first row for each ID. A row's own ID goes before the same
+    /// ID as an alias of another row.
     pub fn of<T: Keyed>(rows: &[T]) -> Self {
         let mut index = Index {
             slots: HashMap::with_capacity_and_hasher(rows.len(), BuildHasherDefault::default()),
             spill: Vec::new(),
         };
-        for (at, row) in rows.iter().enumerate() {
-            let Some(key) = row.key() else {
-                continue;
-            };
+        let own = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(at, row)| Some((at, row.key()?)));
+        let others = rows
+            .iter()
+            .enumerate()
+            .flat_map(|(at, row)| row.aliases().map(move |key| (at, key)));
+        for (at, key) in own.chain(others) {
             match index.slots.entry(hashed(key)) {
                 hash_map::Entry::Vacant(slot) => {
                     slot.insert(at as u32);
                 }
                 // the first row with an id stays the one found, as a walk would find it
                 hash_map::Entry::Occupied(slot) => {
-                    if rows[*slot.get() as usize].key() != Some(key) {
+                    if !answers(&rows[*slot.get() as usize], key) {
                         index.spill.push(at as u32);
                     }
                 }
@@ -555,12 +571,17 @@ impl Index {
 
     /// Checks the ID on the indexed row and looks through collisions if it differs.
     pub fn find<'a, T: Keyed>(&self, rows: &'a [T], key: &T::Key) -> Option<&'a T> {
-        let held = |at: &u32| rows.get(*at as usize).filter(|row| row.key() == Some(key));
+        let held = |at: &u32| rows.get(*at as usize).filter(|row| answers(*row, key));
         self.slots
             .get(&hashed(key))
             .and_then(held)
             .or_else(|| self.spill.iter().find_map(held))
     }
+}
+
+/// Whether `row` goes by `key`, as its own id or as another.
+fn answers<T: Keyed>(row: &T, key: &T::Key) -> bool {
+    row.key() == Some(key) || row.aliases().any(|alias| alias == key)
 }
 
 /// The hash an [`Index`] files an id under.
@@ -600,5 +621,54 @@ impl LibraryState {
 
     pub fn artists(&self) -> &[SavedArtist] {
         self.ready().map_or(&[], |ready| ready.artists.as_slice())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use music::TrackMeta;
+
+    use super::*;
+
+    fn id(id: &str) -> TrackId {
+        TrackId::from(id.to_owned())
+    }
+
+    /// The song a liked video is listed as, which keeps the id of the video.
+    fn song(own: &str, liked_as: &[&str]) -> Track {
+        Track {
+            id: Some(id(own)),
+            meta: TrackMeta {
+                aliases: liked_as.iter().map(|alias| id(alias)).collect(),
+                ..TrackMeta::default()
+            }
+            .into(),
+            ..Track::default()
+        }
+    }
+
+    #[test]
+    fn a_video_liked_as_another_song_is_held() {
+        let rows = Rows::from(vec![song("other", &[]), song("song", &["video"])]);
+
+        assert!(rows.holds(&id("song")));
+        assert_eq!(rows.find(&id("video")), rows.get(1));
+        assert!(!rows.holds(&id("neither")));
+    }
+
+    #[test]
+    fn the_row_with_the_id_goes_before_one_that_also_goes_by_it() {
+        let rows = Rows::from(vec![song("song", &["video"]), song("video", &[])]);
+
+        assert_eq!(rows.find(&id("video")), rows.get(1));
+    }
+
+    #[test]
+    fn unliking_the_video_takes_the_song_out_of_a_fresh_list() {
+        let mut tracks = vec![song("song", &["video"]), song("other", &[])];
+
+        lay_over(&mut tracks, vec![(id("video"), None)], None);
+
+        assert_eq!(tracks, [song("other", &[])]);
     }
 }

@@ -13,7 +13,7 @@ use music::connect::{
 use music::features::{Profiles, Radio};
 use music::{Contributor, Features, ItemId, MusicApi, Track, TrackId};
 
-use crate::origin::{Origin, Whence};
+use crate::origin::{Origin, Provenance, Whence};
 use crate::queue::{Order, QueueKind, QueuePosition};
 
 /// How long a volume or a play state asked of another device is shown before the device has
@@ -48,6 +48,9 @@ pub type RemoteWindow = (
     Vec<(Track, QueuedTrack)>,
 );
 
+/// Songs of the queue, each with the row other devices know it by.
+type Rows = Vec<(Track, QueuedTrack)>;
+
 /// A value asked of another device, shown in place of what it reports until it reports it.
 pub struct Held<T> {
     pub device: String,
@@ -78,13 +81,16 @@ impl<T> Held<T> {
 /// Playback asked of another device, drawn in place of its reports until one shows it.
 pub struct Shift {
     pub state: Arc<Snapshot>,
-    /// What the device last reported, shown again when the hold runs out unconfirmed.
+    /// What the device last reported, which [`Self::landed`] keeps. It is shown again when the hold runs out unconfirmed.
     pub reported: Arc<Snapshot>,
     /// Whether the asked track differs from the last reported one.
     pub new_track: bool,
     pub kind: Shifting,
     /// When it was asked, which a report has to postdate to confirm a position.
     pub asked: SystemTime,
+    /// The ids of the songs the device was sent through one after another and has yet to report,
+    /// the asked one last. It goes past them in this order, however late its reports arrive.
+    way: Vec<String>,
 }
 
 /// What a predicted command does, which decides how a report confirms it.
@@ -96,14 +102,80 @@ pub enum Shifting {
     Skip,
     /// Starts a track playing, so its play state stands over the reported one.
     Play,
+    /// Changes what comes after the track and leaves everything else alone.
+    Edit,
 }
 
+/// How long a device that is on the asked song has to report nothing more to count as done, when it
+/// never told of every song on the way there.
+const REST: Duration = Duration::from_secs(2);
+
 impl Shift {
-    /// Whether `reported` shows what was asked. Reaching another track is enough for a skip or a
-    /// start. Otherwise the device has to have measured, after the ask, a position between the
-    /// asked one and where the asked clock has run to, so a seek it carried out late still counts.
-    pub fn landed(&self, reported: &Snapshot) -> bool {
-        if current_id(reported) != current_id(&self.state) {
+    /// What a command leads to. `before` is what was asked of the same device and is still held.
+    pub fn new(
+        kind: Shifting,
+        state: Arc<Snapshot>,
+        reported: Arc<Snapshot>,
+        before: Option<&Self>,
+    ) -> Self {
+        let mut way = before.map_or_else(Vec::new, |before| before.way.clone());
+        let id = current_id(&state);
+        let last = way.last().map(String::as_str);
+        if id != last.or_else(|| current_id(before.map_or(&*reported, |before| &*before.state))) {
+            way.extend(id.map(str::to_owned));
+        }
+        Self {
+            new_track: id != current_id(&reported),
+            state,
+            reported,
+            kind,
+            asked: SystemTime::now(),
+            way,
+        }
+    }
+
+    /// Whether the device has yet to come to the asked song.
+    pub fn travels(&self) -> bool {
+        self.new_track || !self.way.is_empty()
+    }
+
+    /// Whether the device has been on the asked song for a while without saying that it went past every
+    /// other one. It tells only of the newest when several change quickly.
+    pub fn rests(&self) -> bool {
+        let past = |at: SystemTime| at.elapsed().is_ok_and(|since| since >= REST);
+        !self.way.is_empty()
+            && current_id(&self.reported) == current_id(&self.state)
+            && self.reported.stamp.is_some_and(past)
+            && past(self.asked)
+    }
+
+    /// Takes in what the device reports and answers whether that shows what was asked. The asked song
+    /// does not count while the device has others to go past before it. Otherwise reaching another
+    /// track is enough for a skip or a start. On the same track the device has to have measured, after
+    /// the ask, a position between the asked one and where the asked clock has run to, so a seek it
+    /// carried out late still counts.
+    pub fn landed(&mut self, reported: &Arc<Snapshot>) -> bool {
+        let before = std::mem::replace(&mut self.reported, reported.clone());
+        let since = reported.live_position().abs_diff(before.live_position());
+        // the same play told again is no step on the way
+        if current_id(reported) != current_id(&before) || since > SEEK_MATCH {
+            let passed = |id: &String| Some(id.as_str()) == current_id(reported);
+            if let Some(at) = self.way.iter().position(passed) {
+                self.way.drain(..=at);
+            }
+        }
+        if self.kind == Shifting::Edit {
+            // a report names only the first songs, and it knows an added one by a uid of its own
+            let moved_on = current_id(reported) != current_id(&self.state);
+            let ids = |state: &Snapshot| -> Vec<String> {
+                state.upcoming.iter().map(|row| row.id.clone()).collect()
+            };
+            let (there, asked, before) = (ids(reported), ids(&self.state), ids(&before));
+            // a report from before the edit can begin with the same songs
+            let edited = there != before && there.iter().zip(&asked).all(|(a, b)| a == b);
+            return moved_on || edited;
+        }
+        if !self.way.is_empty() || current_id(reported) != current_id(&self.state) {
             return false;
         }
         if self.new_track && self.kind != Shifting::Seek {
@@ -120,14 +192,21 @@ impl Shift {
 
     /// The report with the asked track, queue and position drawn over it.
     pub fn over(&self, reported: &Arc<Snapshot>) -> Arc<Snapshot> {
+        if self.kind == Shifting::Edit {
+            return Arc::new(Snapshot {
+                upcoming: self.state.upcoming.clone(),
+                ..(**reported).clone()
+            });
+        }
         Arc::new(Snapshot {
             playing: match self.kind {
                 Shifting::Play => self.state.playing,
-                Shifting::Seek | Shifting::Skip => reported.playing,
+                Shifting::Seek | Shifting::Skip | Shifting::Edit => reported.playing,
             },
             volume: reported.volume,
             shuffle: reported.shuffle,
             repeat: reported.repeat,
+            autoplay: reported.autoplay,
             ..(*self.state).clone()
         })
     }
@@ -148,6 +227,52 @@ pub fn recent_queue(queue: &Order<Origin>) -> Vec<QueuedTrack> {
     let mut previous: Vec<_> = queue.connect_previous().rev().take(PREVIOUS).collect();
     previous.reverse();
     previous
+}
+
+/// The songs of `queue` before and behind the ones `state` tells of, among those that are `owned`. Another
+/// device tells only some of a long queue, up to `most` coming songs, so one that comes back would lose the
+/// rest. Both are empty unless this is the same queue.
+pub fn untold<O: Provenance>(
+    queue: &Order<O>,
+    state: &Snapshot,
+    most: usize,
+    owned: impl Fn(&Track, &QueuedTrack) -> bool,
+) -> (Rows, Rows) {
+    // the rest of a collection is read from the provider
+    if state.context.is_some() || state.track.is_none() {
+        return Default::default();
+    }
+    let rows = queue.connect_previous().chain(queue.connect_current());
+    let songs = queue.tracks().filter(|track| track.provider_id().is_some());
+    let mut own: Vec<_> = songs
+        .zip(rows.chain(queue.connect_upcoming()))
+        .filter(|(track, row)| owned(track, row))
+        .map(|(track, row)| (track.clone(), row))
+        .collect();
+    let place = |told: &[&QueuedTrack]| {
+        let same = |own: &[(Track, QueuedTrack)]| {
+            let mut pairs = own.iter().zip(told);
+            pairs.all(|((_, own), told)| own.id == told.id)
+        };
+        own.windows(told.len()).position(same)
+    };
+    let ahead = state.track.iter().chain(&state.upcoming);
+    let told: Vec<_> = state.previous.iter().chain(ahead).collect();
+    let ahead = &told[state.previous.len()..];
+    let (from, to) = match place(&told) {
+        Some(at) if ahead.len() < told.len() => (at, at + told.len()),
+        // what was played there is not what was played here
+        _ => match place(ahead) {
+            Some(at) => (0, at + ahead.len()),
+            None => return Default::default(),
+        },
+    };
+    let behind = own.split_off(match state.upcoming.len() == most {
+        true => to,
+        false => own.len(),
+    });
+    own.truncate(from);
+    (own, behind)
 }
 
 /// The collection a track was queued from, as the device network names it. `None` for one it has
@@ -190,12 +315,14 @@ pub async fn person(features: &Features, id: String) -> Option<(String, Arc<Cont
 /// Reads in what a start names: the collection if it has one the track is in, otherwise the
 /// track and the tracks that follow it. `features` are the provider's, which pick where a
 /// collection's radio comes from. A handover reads only its current song beyond what is known,
-/// so it plays at once, and says whether songs are missing for `Devices::fill` to read.
+/// so it plays at once, and says whether songs are missing for `Devices::fill` to read. `songs` are those of
+/// the listener's library when the app holds them all, which spares reading them for [`Collection::Saved`].
 pub async fn load(
     client: Arc<dyn MusicApi>,
     features: Features,
     start: Start,
     mut known: HashMap<String, Track>,
+    songs: Option<Arc<Vec<Track>>>,
 ) -> Result<Loaded> {
     let Start {
         state: start,
@@ -212,7 +339,17 @@ pub async fn load(
                 client.playlist_tracks(id).await?,
                 Some(Origin::playlist(ItemId::provider(id.as_str()))),
             ),
-            Some(Collection::Saved) => (client.saved_tracks().await?, Some(Origin::saved())),
+            Some(Collection::Saved) => {
+                let playing = start.track.as_ref().map(|row| row.id.as_str());
+                let holds = |songs: &Arc<Vec<Track>>| {
+                    songs.iter().any(|track| track.provider_id() == playing)
+                };
+                let tracks = match songs.filter(holds) {
+                    Some(songs) => Arc::unwrap_or_clone(songs),
+                    None => client.saved_tracks().await?,
+                };
+                (tracks, Some(Origin::saved()))
+            }
             // a radio that was refused elsewhere plays here: its seed, then what the station brings
             Some(Collection::Radio(id)) => {
                 let mut tracks = match features.get::<dyn Radio>() {
@@ -422,6 +559,7 @@ pub fn started(state: &Snapshot, asked: &Snapshot) -> Option<Snapshot> {
             volume: state.volume,
             shuffle: asked.shuffle.or(state.shuffle),
             repeat: state.repeat,
+            autoplay: state.autoplay,
             ..asked.clone()
         },
         asked.position,
@@ -455,4 +593,135 @@ pub fn jumped(state: &Snapshot, row: &QueuedTrack, forward: bool) -> Option<Snap
     jump.index = None;
     jump.playing = true;
     Some(seeked(&jump, Duration::ZERO))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queue(ids: &[&str]) -> Arc<Snapshot> {
+        let row = |id: &&str| QueuedTrack::new((*id).to_owned(), false);
+        Arc::new(Snapshot {
+            upcoming: ids.iter().map(row).collect(),
+            ..Snapshot::default()
+        })
+    }
+
+    /// A device on the song `id`, `at` seconds into it as of now.
+    fn on(id: &str, at: u64) -> Arc<Snapshot> {
+        Arc::new(Snapshot {
+            track: Some(QueuedTrack::new(id.to_owned(), false)),
+            playing: true,
+            position: Duration::from_secs(at),
+            stamp: Some(SystemTime::now()),
+            ..Snapshot::default()
+        })
+    }
+
+    /// The last of the skips through the songs `ids`, asked of a device that is on `a`.
+    fn skips(ids: &[&str]) -> Shift {
+        let ask = |before: Option<Shift>, id: &&str| {
+            let shift = Shift::new(Shifting::Skip, on(id, 0), on("a", 60), before.as_ref());
+            Some(shift)
+        };
+        ids.iter().fold(None, ask).unwrap()
+    }
+
+    #[test]
+    fn a_queue_that_comes_back_keeps_the_songs_that_were_not_told() {
+        let song = |at: usize| Track {
+            id: Some(TrackId::Provider(at.to_string())),
+            ..Track::default()
+        };
+        let mut own = Order::<Origin>::new(false);
+        own.start((0..100).map(song).collect(), 30, None);
+        let rows = |from: usize, to: usize| -> Vec<_> {
+            let row = |at: usize| QueuedTrack::new(at.to_string(), false);
+            (from..to).map(row).collect()
+        };
+        // the song `at` with the `past` ones before it and the `next` ones after it
+        let told = |at: usize, past: usize, next: usize| Snapshot {
+            previous: rows(at - past, at),
+            track: rows(at, at + 1).pop(),
+            upcoming: rows(at + 1, at + 1 + next),
+            ..Snapshot::default()
+        };
+        let kept = |state: &Snapshot| {
+            let (before, behind) = untold(&own, state, 50, |_, _| true);
+            let ids = |songs: Vec<(Track, QueuedTrack)>| -> Vec<usize> {
+                let ids = songs.into_iter().map(|(_, row)| row.id.parse());
+                ids.collect::<Result<_, _>>().unwrap()
+            };
+            (ids(before), ids(behind))
+        };
+        let all = |from: usize, to: usize| (from..to).collect::<Vec<_>>();
+
+        assert_eq!(kept(&told(30, 10, 50)), (all(0, 20), all(81, 100)));
+        // the other device went on by two songs, or back by two
+        assert_eq!(kept(&told(32, 10, 50)), (all(0, 22), all(83, 100)));
+        assert_eq!(kept(&told(28, 8, 50)), (all(0, 20), all(79, 100)));
+        // it told of every coming song, or some were removed from the end there
+        assert_eq!(kept(&told(70, 10, 29)), (all(0, 60), vec![]));
+        assert_eq!(kept(&told(70, 10, 20)), (all(0, 60), vec![]));
+
+        // other songs were played there
+        let mut other = told(30, 10, 50);
+        other.previous.swap(0, 1);
+        assert_eq!(kept(&other), (vec![], all(81, 100)));
+        assert_eq!(kept(&told(30, 0, 50)), (vec![], all(81, 100)));
+        // other songs come there
+        let mut other = told(30, 10, 50);
+        other.upcoming.swap(0, 1);
+        assert_eq!(kept(&other), (vec![], vec![]));
+        let album = Snapshot {
+            context: Some(Collection::Album("album".into())),
+            ..told(30, 10, 50)
+        };
+        assert_eq!(kept(&album), (vec![], vec![]));
+        assert_eq!(kept(&Snapshot::default()), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_report_from_the_way_there_does_not_confirm_the_way_back() {
+        let mut shift = skips(&["b", "c", "d", "c", "b"]);
+        // the device says again where it was before, then goes past the songs
+        for (id, at) in [("a", 61), ("b", 0), ("b", 0), ("c", 0), ("d", 0), ("c", 0)] {
+            assert!(!shift.landed(&on(id, at)), "{id}");
+        }
+        assert!(shift.landed(&on("b", 0)));
+
+        let mut back = skips(&["b", "a"]);
+        assert!(!back.landed(&on("a", 61)) && !back.landed(&on("b", 0)));
+        assert!(back.travels());
+        assert!(back.landed(&on("a", 0)));
+    }
+
+    #[test]
+    fn a_device_that_told_of_its_last_song_only_has_arrived_once_it_rests() {
+        let mut shift = skips(&["b", "c", "b"]);
+        assert!(!shift.landed(&on("b", 0)) && !shift.rests());
+        let past = SystemTime::now().checked_sub(REST).unwrap();
+        shift.asked = past;
+        assert!(!shift.rests());
+        Arc::make_mut(&mut shift.reported).stamp = Some(past);
+        assert!(shift.rests());
+        // one that rests on another song is still on its way
+        shift.landed(&on("c", 0));
+        Arc::make_mut(&mut shift.reported).stamp = Some(past);
+        assert!(!shift.rests());
+    }
+
+    #[test]
+    fn a_report_from_before_an_edit_does_not_confirm_it() {
+        let before = queue(&["a", "b"]);
+        for (asked, confirmed) in [
+            (queue(&[]), queue(&[])),
+            (queue(&["a"]), queue(&["a"])),
+            (queue(&["a", "b", "c"]), queue(&["a", "b", "c"])),
+        ] {
+            let mut shift = Shift::new(Shifting::Edit, asked, before.clone(), None);
+            assert!(!shift.landed(&before));
+            assert!(shift.landed(&confirmed));
+        }
+    }
 }

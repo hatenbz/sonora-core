@@ -42,6 +42,31 @@ const SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS plays_scope_time
         ON plays (scope, played_at DESC);
+    CREATE INDEX IF NOT EXISTS plays_track
+        ON plays (provider, track_id, played_at);
+    CREATE TABLE IF NOT EXISTS heard_plays (
+        provider TEXT NOT NULL,
+        track_id TEXT NOT NULL,
+        played_at INTEGER NOT NULL,
+        heard_ms INTEGER,
+        counted INTEGER NOT NULL,
+        PRIMARY KEY (provider, track_id, played_at)
+    );
+    CREATE TABLE IF NOT EXISTS account_changes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        track_id TEXT NOT NULL,
+        played_at INTEGER NOT NULL,
+        UNIQUE (kind, provider, track_id, played_at)
+    );
+    CREATE TABLE IF NOT EXISTS account_loves (
+        work TEXT PRIMARY KEY,
+        artist TEXT NOT NULL,
+        title TEXT NOT NULL,
+        loved_at INTEGER,
+        gone_at INTEGER
+    ) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS forgotten_plays (
         scope TEXT NOT NULL,
         provider TEXT NOT NULL,

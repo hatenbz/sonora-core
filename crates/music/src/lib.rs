@@ -75,6 +75,9 @@ pub use sound::equalizer::{self, Equalizer};
 pub use sound::output::{self, Server as SoundServer, missing_bridge};
 pub use sound::spectrum::{Analyzer, Level, Listening, Spectrum, Watch};
 
+/// The artist of a file whose tags and name tell of none.
+pub const UNKNOWN_ARTIST: &str = "Unknown Artist";
+
 pub const LOCAL_TRACK_PREFIX: &str = "local:";
 pub const LOCAL_ALBUM_PREFIX: &str = "local-album:";
 pub const LOCAL_ARTIST_PREFIX: &str = "local-artist:";
@@ -1585,6 +1588,15 @@ pub trait MusicProvider: Send + Sync {
     /// as. It only stores the choice, so a live session applies it once it is rebuilt.
     fn choose_identity(&self, _id: &str) -> Result<()> {
         anyhow::bail!("this provider has no identities to choose from")
+    }
+
+    /// What tells the identity in use apart from the others of the account, on every device of the listener
+    /// alike. `None` for a sign-in that is one identity.
+    fn acts_as(&self) -> Option<String> {
+        let mut identities = self.identities().into_iter();
+        identities
+            .find(|identity| identity.active)
+            .map(|identity| identity.account.id)
     }
 
     /// A factory for the provider's playback engine that can work without sign-in and scan,

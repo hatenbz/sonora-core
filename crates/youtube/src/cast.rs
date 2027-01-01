@@ -724,6 +724,7 @@ async fn control(shared: &Arc<Shared>, device: &str, command: Command) -> Result
         }
         Command::Shuffle(_)
         | Command::Repeat(_)
+        | Command::Autoplay(_)
         | Command::SetQueue { .. }
         | Command::SelectQueue(_)
         | Command::Start(_) => Ok(()),
@@ -754,6 +755,7 @@ fn report(shared: &Shared) {
 fn device(cast: &Cast) -> Device {
     Device {
         id: cast.found.id.clone(),
+        unit: None,
         name: cast.found.name.clone(),
         kind: cast.found.kind,
         volume: cast.reported.volume.unwrap_or(1.),

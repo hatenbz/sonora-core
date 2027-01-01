@@ -10,6 +10,8 @@
 use std::collections::HashSet;
 use std::future::Future;
 
+use account::SessionAsk;
+use account::place::{Arrival, Refused};
 use music::features::IsrcLookup;
 use rooms::clock::Clock;
 use rooms::link::{self, Heard, Link};
@@ -18,6 +20,7 @@ use rooms::room::{
     CHECK, CODE_LENGTH, DRIFT, Held, LATE, LOOKING, Mark, NUDGE, RETRIES, Room, apart, asked_for,
     ids, marked, outgoing, shareable, shared_upcoming, upcoming_ids,
 };
+use rooms::seat::{Seat, Ticket, Token, Wait};
 use rooms::server;
 use rooms::wire::{Capability, Carried, Member, Reason, Reply, Request, Shared, VERSION};
 use tokio::task::AbortHandle;
@@ -138,6 +141,39 @@ pub(crate) enum Ask {
     Join(String),
     Leave,
     Remove(String),
+    /// What another device of the listener asked for, with the number it hears back by when that fails.
+    For(String, Box<Ask>),
+    /// Takes over the place another device had, since the music is here now.
+    TakeOver(Box<Seat>, Arrival),
+    /// Gives the place up, since another device has it.
+    StepDown,
+}
+
+impl Ask {
+    /// What `ask` of another device comes to here.
+    pub fn of(ask: SessionAsk, id: String) -> Option<Self> {
+        let ask = match ask {
+            SessionAsk::Start => Self::Start,
+            SessionAsk::Join { code } => Self::Join(code),
+            SessionAsk::Leave => Self::Leave,
+            SessionAsk::Kick { member } => Self::Remove(member),
+            SessionAsk::Unknown => return None,
+        };
+        Some(Self::For(id, Box::new(ask)))
+    }
+}
+
+/// What the listener's other devices are to know of the place this phone has in a session.
+#[derive(Debug)]
+pub(crate) enum Seating {
+    /// The place, or nothing while there is none here.
+    Here(Option<Box<Seat>>),
+    /// The session is over for the listener.
+    Over(Ticket),
+    /// Another device has the place now, which was this one.
+    Passed(Box<Seat>),
+    /// Something that another device asked for did not work out.
+    Refused(Refused),
 }
 
 /// What work for the session brought. It comes back to the player as a command.
@@ -259,6 +295,16 @@ pub(super) struct Listening {
     /// Counts the work started.
     serial: u64,
     said: Together,
+    /// What the place in the session goes by, which other devices take it over with.
+    ticket: Option<Ticket>,
+    /// The member this phone was last, once the server let it in.
+    was: Option<String>,
+    /// How the music came here, until the session of a place that was taken over tells its state.
+    arrival: Option<Arrival>,
+    /// The number of the request of another device under way.
+    asked_by: Option<String>,
+    /// The place as it was told last.
+    seated: Option<Seat>,
 }
 
 impl Listening {
@@ -267,6 +313,7 @@ impl Listening {
         *self = Self {
             serial: self.serial,
             said: std::mem::take(&mut self.said),
+            seated: self.seated.take(),
             ..Self::default()
         };
     }
@@ -296,6 +343,11 @@ impl Listening {
     /// Stays in the session without playing along until the listener presses play.
     pub(super) fn step_aside(&mut self) {
         self.aside = self.room.is_some();
+    }
+
+    /// Whether the listener is in a session.
+    pub(super) fn is_in(&self) -> bool {
+        self.room.is_some()
     }
 
     pub(super) fn is_aside(&self) -> bool {
@@ -407,6 +459,24 @@ impl Deck {
                     self.listening.send(Request::Kick { member });
                 }
             }
+            Ask::For(id, ask) => {
+                if self.listening.asking {
+                    let reason = Reason::Busy;
+                    let provider = None;
+                    return (self.seats)(Seating::Refused(Refused {
+                        id,
+                        reason,
+                        provider,
+                    }));
+                }
+                self.listening.asked_by = Some(id);
+                self.ask_session(*ask);
+                if !self.listening.asking {
+                    self.listening.asked_by = None;
+                }
+            }
+            Ask::TakeOver(seat, arrival) => self.take_seat(*seat, arrival),
+            Ask::StepDown => self.pass_seat(),
         }
     }
 
@@ -415,7 +485,10 @@ impl Deck {
             return;
         }
         let Some(provider) = self.account_here() else {
-            return self.say(SessionNotice::StartNeedsAccount);
+            return self.deny(Reason::Invalid, None, SessionNotice::StartNeedsAccount);
+        };
+        let Some(token) = self.new_ticket() else {
+            return;
         };
         let (name, image) = self.me(&provider);
         let features = Capability::supported();
@@ -425,6 +498,7 @@ impl Deck {
             image,
             provider,
             features,
+            token,
         });
     }
 
@@ -439,19 +513,97 @@ impl Deck {
             return;
         }
         // Without an account there is nothing to play the session on.
-        let Some(request) = self.join_request(code) else {
-            return self.say(SessionNotice::JoinNeedsAccount);
-        };
-        if self.listening.room.is_some() {
-            self.leave_session();
+        if self.account_here().is_none() {
+            return self.deny(Reason::Invalid, None, SessionNotice::JoinNeedsAccount);
         }
-        self.connect(request);
+        if self.listening.room.is_some() {
+            let asked_by = self.listening.asked_by.take();
+            self.leave_session();
+            self.listening.asked_by = asked_by;
+        }
+        if self.new_ticket().is_none() {
+            return;
+        }
+        if let Some(request) = self.join_request(code) {
+            self.connect(request);
+        }
+    }
+
+    /// Makes up what the place in the next session goes by, on the server the settings name.
+    fn new_ticket(&mut self) -> Option<Token> {
+        let url = std::env::var(server::VARIABLE)
+            .unwrap_or_else(|_| self.accounts.settings.session_server());
+        match Ticket::new(url) {
+            Ok(ticket) => {
+                let token = ticket.token.clone();
+                self.listening.ticket = Some(ticket);
+                Some(token)
+            }
+            Err(error) => {
+                log::warn!("listening: {error:#}");
+                self.deny(Reason::Invalid, None, SessionNotice::Failed);
+                None
+            }
+        }
+    }
+
+    /// Goes on in the session `seat` is in, in place of the device that was in it. It shows as one whose
+    /// connection is being made again until the server let this phone in.
+    fn take_seat(&mut self, seat: Seat, arrival: Arrival) {
+        log::info!("listening {}: taking the place over", seat.room.tag());
+        self.end_session();
+        self.listening.ticket = Some(seat.ticket);
+        self.listening.room = Some(seat.room);
+        self.listening.arrival = Some(arrival);
+        self.reconnect();
+    }
+
+    /// Leaves the place to the device that has it now. The session goes on, and so does what it shows here.
+    fn pass_seat(&mut self) {
+        if let Some(seat) = self.seat() {
+            log::info!("listening {}: another device goes on", seat.room.tag());
+            (self.seats)(Seating::Passed(Box::new(seat)));
+        }
+        self.listening.reset();
+    }
+
+    /// Drops the session, which is over for all of the listener's devices.
+    fn end_session(&mut self) {
+        if let Some(ticket) = self.listening.ticket.take() {
+            (self.seats)(Seating::Over(ticket));
+        }
+        self.listening.reset();
+    }
+
+    /// Says that a start or a join did not work out, to the device that asked for it or with `notice` here.
+    fn deny(&mut self, reason: Reason, provider: Option<String>, notice: SessionNotice) {
+        match self.listening.asked_by.take() {
+            Some(id) => (self.seats)(Seating::Refused(Refused {
+                id,
+                reason,
+                provider,
+            })),
+            None => self.say(notice),
+        }
+    }
+
+    fn seat(&self) -> Option<Seat> {
+        let session = &self.listening;
+        Some(Seat {
+            ticket: session.ticket.clone()?,
+            room: session.room.clone()?,
+            reconnecting: session.retry.is_some() || session.asking,
+            wait: session.hold.as_ref().map(|hold| Wait {
+                song: hold.song.clone(),
+                looking: hold.waiting == Held::Looking,
+            }),
+        })
     }
 
     /// Leaves the session, which ends it for everyone when this app hosts it.
     fn leave_session(&mut self) {
         if self.listening.room.is_none() {
-            return self.listening.reset();
+            return self.end_session();
         }
         let notice = if self.listening.hosting() {
             SessionNotice::Ended
@@ -460,7 +612,7 @@ impl Deck {
         };
         log::info!("listening {}: leaving", self.listening.tag());
         self.listening.send(Request::Leave);
-        self.listening.reset();
+        self.end_session();
         self.say(notice);
     }
 
@@ -482,6 +634,7 @@ impl Deck {
 
     fn join_request(&self, code: String) -> Option<Request> {
         let here = self.account_here()?;
+        let token = self.listening.ticket.as_ref()?.token.clone();
         let accounts = self.accounts.accounts().into_iter();
         let mut providers: Vec<String> = accounts
             .filter(|account| account.authenticated)
@@ -501,12 +654,15 @@ impl Deck {
             providers,
             provider: Some(here),
             features,
+            token,
+            was: self.listening.was.clone(),
         })
     }
 
     fn connect(&mut self, first: Request) {
-        let url = std::env::var(server::VARIABLE)
-            .unwrap_or_else(|_| self.accounts.settings.session_server());
+        let Some(url) = (self.listening.ticket.as_ref()).map(|ticket| ticket.server.clone()) else {
+            return;
+        };
         let (link, mut heard) = Link::open(&tokio::runtime::Handle::current(), url, first);
         self.listening.link = Some(link);
         self.listening.asking = true;
@@ -579,9 +735,19 @@ impl Deck {
                     members.len()
                 );
                 let acts = self.acts;
+                let arrival = self.listening.arrival.take();
+                let follows = |state: &Shared| match &arrival {
+                    Some(arrival) => {
+                        arrival.follows(state, self.current_id().as_ref(), self.wants_play)
+                    }
+                    None => state.track.is_some(),
+                };
+                let waiting = state.clone().filter(follows);
                 let session = &mut self.listening;
                 session.asking = false;
+                session.asked_by = None;
                 session.retries = 0;
+                session.was = Some(you.clone());
                 session.room = Some(Room {
                     code,
                     provider,
@@ -591,8 +757,8 @@ impl Deck {
                 });
                 session.echoed = session.sent;
                 session.baseline = None;
-                session.shared = state.clone();
-                session.waiting = state.filter(|state| state.track.is_some());
+                session.shared = state;
+                session.waiting = waiting;
                 session.seen = acts;
                 session.starting = false;
                 session.awake = Some((Instant::now(), SystemTime::now()));
@@ -635,11 +801,11 @@ impl Deck {
                 self.listening.timed = true;
             }
             Reply::Ended => {
-                self.listening.reset();
+                self.end_session();
                 self.say(SessionNotice::Ended);
             }
             Reply::Kicked => {
-                self.listening.reset();
+                self.end_session();
                 self.say(SessionNotice::Removed);
             }
             Reply::Error { reason, provider } => self.refused(reason, provider),
@@ -653,25 +819,20 @@ impl Deck {
             "listening {}: the server refused: {reason:?}",
             self.listening.tag()
         );
+        if reason == Reason::Moved {
+            return self.pass_seat();
+        }
         if !self.listening.asking {
             return;
         }
-        let rejoining = self.listening.room.is_some();
-        self.listening.reset();
-        self.say(match reason {
-            Reason::NotFound if rejoining => SessionNotice::Ended,
-            Reason::NotFound => SessionNotice::NotFound,
-            Reason::Full => SessionNotice::Full,
-            Reason::RateLimited => SessionNotice::TooManyTries,
-            Reason::TooMany => SessionNotice::TooManySessions,
-            Reason::Provider => SessionNotice::NeedsService {
-                service: self.service(&provider.unwrap_or_default()),
-            },
-            Reason::Unsupported => SessionNotice::Unsupported,
-            Reason::Busy | Reason::Version | Reason::Invalid | Reason::Unknown => {
-                SessionNotice::Failed
-            }
-        });
+        let asked_by = self.listening.asked_by.take();
+        let notice = match reason {
+            Reason::NotFound if self.listening.room.is_some() => SessionNotice::Ended,
+            _ => denied(reason, |slug| self.service(slug), provider.as_deref()),
+        };
+        self.end_session();
+        self.listening.asked_by = asked_by;
+        self.deny(reason, provider, notice);
     }
 
     /// Tries a connection that went again, a little later each time, or gives the session up.
@@ -679,11 +840,13 @@ impl Deck {
         let session = &mut self.listening;
         (session.link, session.hearing, session.asking) = (None, None, false);
         if session.room.is_none() {
-            session.reset();
-            return self.say(SessionNotice::Unreachable);
+            let asked_by = session.asked_by.take();
+            self.end_session();
+            self.listening.asked_by = asked_by;
+            return self.deny(Reason::Busy, None, SessionNotice::Unreachable);
         }
         if session.retries >= RETRIES {
-            session.reset();
+            self.end_session();
             return self.say(SessionNotice::Lost);
         }
         let wait = Duration::from_secs(1 << session.retries.min(4));
@@ -785,7 +948,8 @@ impl Deck {
     pub(super) fn keep_together(&mut self) {
         let loading = self.status == Status::Loading;
         let loaded = std::mem::replace(&mut self.listening.loading, loading) && !loading;
-        if self.listening.room.is_none() {
+        // a place that was taken over is not here before the server let this phone in
+        if self.listening.room.is_none() || self.listening.arrival.is_some() {
             return;
         }
         self.follow_account();
@@ -1552,49 +1716,82 @@ impl Deck {
         self.locally(|deck| deck.seek_along(aim));
     }
 
-    /// Tells the app how it stands with the session when that changed.
+    /// Tells the app and the other devices how it stands with the session when that changed.
     pub(super) fn tell_session(&mut self) {
+        // The others hear of the place once the server let this phone have it.
+        let seat = self.seat().filter(|_| self.listening.was.is_some());
+        if self.listening.seated != seat {
+            self.listening.seated = seat.clone();
+            (self.seats)(Seating::Here(seat.map(Box::new)));
+        }
         let session = &self.listening;
-        let together = match &session.room {
+        let together = match self.seat() {
+            Some(seat) => Together::of(&seat, |slug| self.service(slug)),
             None if session.asking => Together::Joining,
             None => Together::Apart,
-            Some(room) => {
-                let mut members: Vec<SessionMember> = room
-                    .members
-                    .iter()
-                    .map(|member| SessionMember {
-                        id: member.id.clone(),
-                        name: member.name.clone(),
-                        image: member.image.clone(),
-                        host: member.host,
-                        you: room.is_you(member),
-                        service: member.provider.as_deref().map(|slug| self.service(slug)),
-                        kind: member
-                            .provider
-                            .as_deref()
-                            .map(|slug| music::credentials::kind(slug).to_owned()),
-                    })
-                    .collect();
-                members.sort_by_key(|member| !member.host);
-                Together::Here {
-                    session: SharedSession {
-                        code: room.code.clone(),
-                        service: self.service(&room.provider),
-                        any_service: room.takes_any_provider(),
-                        hosting: room.hosting(),
-                        reconnecting: session.retry.is_some() || session.asking,
-                        members,
-                        wait: session.hold.as_ref().map(|hold| SessionWait {
-                            song: hold.song.clone(),
-                            looking: hold.waiting == Held::Looking,
-                        }),
-                    },
-                }
-            }
         };
         if self.listening.said != together {
             self.listening.said = together.clone();
             self.listener.session(together);
+        }
+    }
+}
+
+impl Together {
+    /// The session of `seat` as the app shows it. `service` is what the account of a slug is called.
+    pub(super) fn of(seat: &Seat, service: impl Fn(&str) -> String) -> Self {
+        let room = &seat.room;
+        let mut members: Vec<SessionMember> = room
+            .members
+            .iter()
+            .map(|member| SessionMember {
+                id: member.id.clone(),
+                name: member.name.clone(),
+                image: member.image.clone(),
+                host: member.host,
+                you: room.is_you(member),
+                service: member.provider.as_deref().map(&service),
+                kind: member
+                    .provider
+                    .as_deref()
+                    .map(|slug| music::credentials::kind(slug).to_owned()),
+            })
+            .collect();
+        members.sort_by_key(|member| !member.host);
+        Self::Here {
+            session: SharedSession {
+                code: room.code.clone(),
+                service: service(&room.provider),
+                any_service: room.takes_any_provider(),
+                hosting: room.hosting(),
+                reconnecting: seat.reconnecting,
+                members,
+                wait: seat.wait.as_ref().map(|wait| SessionWait {
+                    song: wait.song.clone(),
+                    looking: wait.looking,
+                }),
+            },
+        }
+    }
+}
+
+/// What the listener is told when a start or a join was turned down for `reason`.
+pub(super) fn denied(
+    reason: Reason,
+    service: impl Fn(&str) -> String,
+    provider: Option<&str>,
+) -> SessionNotice {
+    match reason {
+        Reason::NotFound => SessionNotice::NotFound,
+        Reason::Full => SessionNotice::Full,
+        Reason::RateLimited => SessionNotice::TooManyTries,
+        Reason::TooMany => SessionNotice::TooManySessions,
+        Reason::Provider => SessionNotice::NeedsService {
+            service: service(provider.unwrap_or_default()),
+        },
+        Reason::Unsupported => SessionNotice::Unsupported,
+        Reason::Busy | Reason::Version | Reason::Moved | Reason::Invalid | Reason::Unknown => {
+            SessionNotice::Failed
         }
     }
 }
