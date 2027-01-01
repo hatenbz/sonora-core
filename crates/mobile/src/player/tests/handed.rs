@@ -63,6 +63,54 @@ async fn songs_that_are_handed_over_get_their_covers_here() {
     }
 }
 
+/// A queue from another device may be written down before its covers are here.
+#[tokio::test]
+async fn a_queue_that_was_kept_without_covers_gets_them_after_a_restart() {
+    let mut rig = Rig::new();
+    rig.album(&["a", "b"], 0).send(Command::Pause);
+    let mut rig = rig.restart();
+    rig.send(Command::Adopt("one".into()));
+    let patience = Duration::from_millis(500);
+    while let Ok(Some(command)) = tokio::time::timeout(patience, rig.incoming.recv()).await {
+        rig.deck.take(command);
+    }
+    let order = &rig.deck.order;
+    let mut songs = order.current().into_iter().chain(order.upcoming());
+    assert!(songs.all(|track| track.cover.is_some()));
+
+    // another device tells of the song without its cover again
+    rig.deck.accounts.remember("one", vec![song("a")]);
+    let known = rig.deck.accounts.pooled("one", &["a".into()]);
+    assert!(known[0].cover.is_some());
+}
+
+/// Two servers of the listener may count their songs alike.
+#[tokio::test]
+async fn a_song_of_another_account_keeps_what_it_is_when_covers_arrive() {
+    let mut rig = Rig::new();
+    rig.sign_in("two", Features::default());
+    rig.album(&["a", "b"], 0)
+        .send(queued("two", &["b"], QueuePlacement::End));
+    let dressed = |id: &str| music::Track {
+        cover: Some("https://own.server".into()),
+        ..song(id)
+    };
+    let songs = ["a", "b"].map(|id| (id.to_owned(), dressed(id)));
+    let songs = HashMap::from(songs);
+    rig.send(Command::Dressed("one".into(), songs.clone()));
+    let order = &rig.deck.order;
+    assert!(order.current().unwrap().cover.is_some());
+    assert!(order.upcoming().all(|track| track.cover.is_none()));
+
+    // the songs of the other account that are out of the queue stay as well
+    rig.deck.slug = Some("two".into());
+    rig.deck.order.start(super::songs(&["c", "a"]), 0, None);
+    rig.deck.order.clear_upcoming();
+    rig.send(Command::Dressed("one".into(), songs));
+    let mut collection = rig.deck.order.collection();
+    assert!(collection.all(|track| track.cover.is_none()));
+}
+
 #[tokio::test]
 async fn songs_an_older_app_sends_play_from_the_chosen_one() {
     let mut phone = Phone::new().await;
