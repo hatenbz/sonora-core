@@ -72,6 +72,13 @@ const BUFFER_BASE_RATE: u32 = 48_000;
 /// often a burst of events can trigger checks.
 const DEVICE_POLL: Duration = Duration::from_millis(500);
 
+/// How often a running stream is checked. A phone's system moves a stream to another output by itself and reports one that
+/// broke, which wakes the watch, so a few looks are enough there and each costs battery.
+const RUNNING_POLL: Duration = match cfg!(any(target_os = "ios", target_os = "android")) {
+    true => IDLE_POLL,
+    false => DEVICE_POLL,
+};
+
 /// How often a paused stream is checked, and a running one whose sound server announces changes.
 /// Starting to play checks a paused one first, and announced changes wake the watch at once.
 const IDLE_POLL: Duration = Duration::from_secs(5);
@@ -785,7 +792,7 @@ impl Device {
         }
     }
 
-    /// How long the watch waits for its next look: `DEVICE_POLL` while the stream runs, and far
+    /// How long the watch waits for its next look: `RUNNING_POLL` while the stream runs, and far
     /// longer once it has paused. A stream whose sound server announces what changes needs fewer
     /// looks either way, but one about to pause is looked at soon for that.
     fn poll(&self) -> Duration {
@@ -799,7 +806,7 @@ impl Device {
             (None, 0) if heard => HEARD_POLL,
             (None, 0) => IDLE_POLL,
             (None, _) if heard => IDLE_POLL,
-            (None, _) => DEVICE_POLL,
+            (None, _) => RUNNING_POLL,
         }
     }
 

@@ -41,7 +41,9 @@ const BEAT: Duration = Duration::from_secs(1);
 /// How long the phone stays connected once it is silent and nobody looks at it, so another device can have it
 /// play on.
 const LINGER: Duration = Duration::from_secs(10 * 60);
-/// How often it looks whether that is over. A timer stands still while the phone sleeps.
+/// How long the app has to be out of sight before its connection rests, so a short look at another app opens no new one.
+const SETTLED: Duration = Duration::from_secs(30);
+/// How often it looks whether either is over. A timer stands still while the phone sleeps.
 const LOOK: Duration = Duration::from_secs(20);
 
 /// The Sonora account the phone is signed in to.
@@ -285,6 +287,13 @@ impl Following {
         used || rested.is_some_and(|rested| rested.is_ok_and(|rested| rested < LINGER))
     }
 
+    /// Whether the connection is to wake the phone as rarely as it can, since nobody has looked at the app for [`SETTLED`].
+    fn rests(&self) -> bool {
+        let left = self.state().left;
+        !*self.front.borrow()
+            && left.is_some_and(|left| left.elapsed().is_ok_and(|away| away >= SETTLED))
+    }
+
     /// Keeps a connection to the account open for as long as that is wanted, over which it tells what other
     /// devices do and asks this one. It would only cost battery after that.
     pub async fn listen(&self) {
@@ -298,6 +307,7 @@ impl Following {
             members.borrow_and_update();
             let shares = *remote.borrow_and_update();
             let wanted = self.wants_word();
+            let rests = self.rests();
             let member = self.member();
             if let Some(stage) = self.stage() {
                 match (&member, wanted) {
@@ -323,7 +333,7 @@ impl Following {
                         self.hear(news);
                     }
                 };
-                account::follow(member, "phone", shares, &self.hurry, hear).await;
+                account::follow(member, "phone", shares, rests, &self.hurry, hear).await;
                 // the sync finds out by itself that the sign-in ended
                 self.sync_now();
                 std::future::pending::<()>().await
@@ -341,7 +351,7 @@ impl Following {
                     if told.is_err() {
                         return false;
                     }
-                    if self.wants_word() != wanted {
+                    if self.wants_word() != wanted || self.rests() != rests {
                         return true;
                     }
                 }
@@ -1025,9 +1035,14 @@ mod tests {
     /// Opens the connection the next request asks for, with Sonora Remote on or off, over which the account tells
     /// its events.
     async fn opens(server: &TcpListener, remote: bool) -> TcpStream {
+        opens_by(server, &format!("kind=phone&remote={remote}")).await
+    }
+
+    /// The same for a connection that is asked for with `query`.
+    async fn opens_by(server: &TcpListener, query: &str) -> TcpStream {
         const LIVE: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
         let (mut stream, asked, _) = request(server).await;
-        assert_eq!(asked, format!("GET /api/live?kind=phone&remote={remote}"));
+        assert_eq!(asked, format!("GET /api/live?{query}"));
         stream.write_all(LIVE).await.unwrap();
         stream
     }
@@ -1121,6 +1136,35 @@ mod tests {
         tokio::select! {
             () = following.listen() => unreachable!(),
             () = serving => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_phone_out_of_sight_asks_for_fewer_pulses_until_it_is_looked_at() {
+        let (server, member) = server().await;
+        let following = Following::of(history(), Some(member), Outbox::new().0);
+        let look = || {
+            following
+                .outbox
+                .now
+                .send_modify(|(_, at)| *at = Instant::now())
+        };
+        following.come_to_front(true);
+        let serving = async {
+            let _seen = opens(&server, true).await;
+            following.come_to_front(false);
+            look();
+            let early = timeout(Duration::from_millis(200), server.accept()).await;
+            assert!(early.is_err(), "a short look elsewhere opened a connection");
+            following.state().left = Some(SystemTime::now() - SETTLED);
+            look();
+            let _unseen = opens_by(&server, "kind=phone&remote=true&pulse=90").await;
+            following.come_to_front(true);
+            opens(&server, true).await;
+        };
+        tokio::select! {
+            () = following.listen() => unreachable!(),
+            served = timeout(Duration::from_secs(10), serving) => served.unwrap(),
         }
     }
 
