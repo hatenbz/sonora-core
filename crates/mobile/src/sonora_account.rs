@@ -357,10 +357,12 @@ impl Following {
                 }
             };
             tokio::select! {
-                () = follow => {}
+                // a phone that is looked at again calls for a new connection too, which is not to be one that rests
+                biased;
                 goes_on = changed => if !goes_on {
                     return;
-                }
+                },
+                () = follow => {}
             }
         }
     }
