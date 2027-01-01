@@ -7,7 +7,7 @@ use std::sync::Arc;
 use account::connect as sonora;
 use account::{MOST_NEXT, Now, Order as Asked, Song, Spot};
 use anyhow::Context as _;
-use logic::connect::{RemoteWindow, collection_of, load, resolve_queue};
+use logic::connect::{RemoteWindow, collection_of, load, resolve_queue, untold};
 use logic::queue::Reach as Window;
 use logic::station::Station;
 use music::Track;
@@ -307,35 +307,19 @@ impl Deck {
         self.fill_up(&handed);
     }
 
-    /// `handed` with the songs behind the last one it tells of, when this is the queue the phone has as well.
-    /// Another device tells only the first ones of a long queue, so one that comes back would lose the rest.
+    /// `handed` with the songs around the ones it tells of, when this is the queue the phone has as well.
     fn completed(&self, mut handed: Handed) -> Handed {
-        let state = &handed.state;
-        // the rest of a collection is read from the provider
-        if state.context.is_some() || state.upcoming.len() != MOST_NEXT {
-            return handed;
-        }
-        let order = &self.order;
-        let rows = order.connect_previous().chain(order.connect_current());
-        let songs = order.tracks().filter(|track| track.provider_id().is_some());
-        let mut own: Vec<_> = songs
-            .zip(rows.chain(order.connect_upcoming()))
-            .filter(|(track, row)| track.playable && self.owner(&row.uid) == handed.slug)
-            .collect();
-        let told: Vec<_> = state.track.iter().chain(&state.upcoming).collect();
-        let same = |own: &[(&Track, QueuedTrack)]| {
-            let mut pairs = own.iter().zip(&told);
-            pairs.all(|((_, own), told)| own.id == told.id)
+        let owned = |track: &Track, row: &QueuedTrack| {
+            track.playable && self.owner(&row.uid) == handed.slug
         };
-        let Some(at) = own.windows(told.len()).position(same) else {
-            return handed;
-        };
-        let untold = own.split_off(at + told.len());
+        let (before, behind) = untold(&self.order, &handed.state, MOST_NEXT, owned);
+        let songs = before.iter().chain(&behind);
+        let songs = songs.map(|(track, row)| (row.id.clone(), track.clone()));
+        handed.songs.extend(songs);
         let state = Arc::make_mut(&mut handed.state);
-        for (track, row) in untold {
-            handed.songs.insert(row.id.clone(), track.clone());
-            state.upcoming.push(row);
-        }
+        let rows = |songs: Vec<(Track, QueuedTrack)>| songs.into_iter().map(|(_, row)| row);
+        state.previous.splice(..0, rows(before));
+        state.upcoming.extend(rows(behind));
         handed
     }
 

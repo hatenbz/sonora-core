@@ -13,7 +13,7 @@ use music::connect::{
 use music::features::{Profiles, Radio};
 use music::{Contributor, Features, ItemId, MusicApi, Track, TrackId};
 
-use crate::origin::{Origin, Whence};
+use crate::origin::{Origin, Provenance, Whence};
 use crate::queue::{Order, QueueKind, QueuePosition};
 
 /// How long a volume or a play state asked of another device is shown before the device has
@@ -47,6 +47,9 @@ pub type RemoteWindow = (
     Option<QueuedTrack>,
     Vec<(Track, QueuedTrack)>,
 );
+
+/// Songs of the queue, each with the row other devices know it by.
+type Rows = Vec<(Track, QueuedTrack)>;
 
 /// A value asked of another device, shown in place of what it reports until it reports it.
 pub struct Held<T> {
@@ -224,6 +227,52 @@ pub fn recent_queue(queue: &Order<Origin>) -> Vec<QueuedTrack> {
     let mut previous: Vec<_> = queue.connect_previous().rev().take(PREVIOUS).collect();
     previous.reverse();
     previous
+}
+
+/// The songs of `queue` before and behind the ones `state` tells of, among those that are `owned`. Another
+/// device tells only some of a long queue, up to `most` coming songs, so one that comes back would lose the
+/// rest. Both are empty unless this is the same queue.
+pub fn untold<O: Provenance>(
+    queue: &Order<O>,
+    state: &Snapshot,
+    most: usize,
+    owned: impl Fn(&Track, &QueuedTrack) -> bool,
+) -> (Rows, Rows) {
+    // the rest of a collection is read from the provider
+    if state.context.is_some() || state.track.is_none() {
+        return Default::default();
+    }
+    let rows = queue.connect_previous().chain(queue.connect_current());
+    let songs = queue.tracks().filter(|track| track.provider_id().is_some());
+    let mut own: Vec<_> = songs
+        .zip(rows.chain(queue.connect_upcoming()))
+        .filter(|(track, row)| owned(track, row))
+        .map(|(track, row)| (track.clone(), row))
+        .collect();
+    let place = |told: &[&QueuedTrack]| {
+        let same = |own: &[(Track, QueuedTrack)]| {
+            let mut pairs = own.iter().zip(told);
+            pairs.all(|((_, own), told)| own.id == told.id)
+        };
+        own.windows(told.len()).position(same)
+    };
+    let ahead = state.track.iter().chain(&state.upcoming);
+    let told: Vec<_> = state.previous.iter().chain(ahead).collect();
+    let ahead = &told[state.previous.len()..];
+    let (from, to) = match place(&told) {
+        Some(at) if ahead.len() < told.len() => (at, at + told.len()),
+        // what was played there is not what was played here
+        _ => match place(ahead) {
+            Some(at) => (0, at + ahead.len()),
+            None => return Default::default(),
+        },
+    };
+    let behind = own.split_off(match state.upcoming.len() == most {
+        true => to,
+        false => own.len(),
+    });
+    own.truncate(from);
+    (own, behind)
 }
 
 /// The collection a track was queued from, as the device network names it. `None` for one it has
@@ -576,6 +625,60 @@ mod tests {
             Some(shift)
         };
         ids.iter().fold(None, ask).unwrap()
+    }
+
+    #[test]
+    fn a_queue_that_comes_back_keeps_the_songs_that_were_not_told() {
+        let song = |at: usize| Track {
+            id: Some(TrackId::Provider(at.to_string())),
+            ..Track::default()
+        };
+        let mut own = Order::<Origin>::new(false);
+        own.start((0..100).map(song).collect(), 30, None);
+        let rows = |from: usize, to: usize| -> Vec<_> {
+            let row = |at: usize| QueuedTrack::new(at.to_string(), false);
+            (from..to).map(row).collect()
+        };
+        // the song `at` with the `past` ones before it and the `next` ones after it
+        let told = |at: usize, past: usize, next: usize| Snapshot {
+            previous: rows(at - past, at),
+            track: rows(at, at + 1).pop(),
+            upcoming: rows(at + 1, at + 1 + next),
+            ..Snapshot::default()
+        };
+        let kept = |state: &Snapshot| {
+            let (before, behind) = untold(&own, state, 50, |_, _| true);
+            let ids = |songs: Vec<(Track, QueuedTrack)>| -> Vec<usize> {
+                let ids = songs.into_iter().map(|(_, row)| row.id.parse());
+                ids.collect::<Result<_, _>>().unwrap()
+            };
+            (ids(before), ids(behind))
+        };
+        let all = |from: usize, to: usize| (from..to).collect::<Vec<_>>();
+
+        assert_eq!(kept(&told(30, 10, 50)), (all(0, 20), all(81, 100)));
+        // the other device went on by two songs, or back by two
+        assert_eq!(kept(&told(32, 10, 50)), (all(0, 22), all(83, 100)));
+        assert_eq!(kept(&told(28, 8, 50)), (all(0, 20), all(79, 100)));
+        // it told of every coming song, or some were removed from the end there
+        assert_eq!(kept(&told(70, 10, 29)), (all(0, 60), vec![]));
+        assert_eq!(kept(&told(70, 10, 20)), (all(0, 60), vec![]));
+
+        // other songs were played there
+        let mut other = told(30, 10, 50);
+        other.previous.swap(0, 1);
+        assert_eq!(kept(&other), (vec![], all(81, 100)));
+        assert_eq!(kept(&told(30, 0, 50)), (vec![], all(81, 100)));
+        // other songs come there
+        let mut other = told(30, 10, 50);
+        other.upcoming.swap(0, 1);
+        assert_eq!(kept(&other), (vec![], vec![]));
+        let album = Snapshot {
+            context: Some(Collection::Album("album".into())),
+            ..told(30, 10, 50)
+        };
+        assert_eq!(kept(&album), (vec![], vec![]));
+        assert_eq!(kept(&Snapshot::default()), (vec![], vec![]));
     }
 
     #[test]

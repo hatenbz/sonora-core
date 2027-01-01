@@ -874,6 +874,32 @@ async fn a_long_queue_comes_back_whole_after_the_other_device_went_on_in_it() {
 }
 
 #[tokio::test]
+async fn the_songs_played_before_come_back_with_those_played_there() {
+    let names: Vec<_> = (0..60).map(|at| format!("n{at}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let mut phone = Phone::new().await;
+    phone.rig.send(Command::Play {
+        slug: "one".into(),
+        tracks: songs(&names),
+        index: 30,
+        origin: None,
+    });
+    phone.rig.sounds();
+    phone.stage.took();
+    phone.stage.taken();
+    phone.settle().await;
+
+    // an app tells the last ten songs it played
+    let mut there = queue(&names, 32, false);
+    there.previous.drain(..22);
+    phone.stage.found(told_by(DESK, Some(login()), there));
+    phone.handle.choose(None);
+    phone.settle().await;
+    let whole = (names[..32].join(" "), "n32".into(), names[33..].join(" "));
+    assert_eq!(phone.shown(), whole);
+}
+
+#[tokio::test]
 async fn music_comes_here_with_its_whole_queue() {
     let mut phone = Phone::new().await;
     let state = Snapshot {
