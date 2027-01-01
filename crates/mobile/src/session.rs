@@ -971,11 +971,18 @@ impl Accounts {
         }
     }
 
+    /// Keeps `tracks` for when the app names them by their ids. A song that comes without its cover does not
+    /// take away the one that is known.
     pub(crate) fn remember(&self, slug: &str, tracks: Vec<music::Track>) {
         let mut pool = held(&self.pool);
-        for track in tracks {
+        for mut track in tracks {
             let Some(id) = track.id.clone() else { continue };
             let key = (slug.to_owned(), id);
+            if track.cover.is_none()
+                && let Some(known) = pool.tracks.get(&key)
+            {
+                track.cover = known.cover.clone();
+            }
             if pool.tracks.insert(key.clone(), Arc::new(track)).is_none() {
                 pool.order.push_back(key);
             }

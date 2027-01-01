@@ -63,6 +63,27 @@ async fn songs_that_are_handed_over_get_their_covers_here() {
     }
 }
 
+/// A queue from another device may be written down before its covers are here.
+#[tokio::test]
+async fn a_queue_that_was_kept_without_covers_gets_them_after_a_restart() {
+    let mut rig = Rig::new();
+    rig.album(&["a", "b"], 0).send(Command::Pause);
+    let mut rig = rig.restart();
+    rig.send(Command::Adopt("one".into()));
+    let patience = Duration::from_millis(500);
+    while let Ok(Some(command)) = tokio::time::timeout(patience, rig.incoming.recv()).await {
+        rig.deck.take(command);
+    }
+    let order = &rig.deck.order;
+    let mut songs = order.current().into_iter().chain(order.upcoming());
+    assert!(songs.all(|track| track.cover.is_some()));
+
+    // another device tells of the song without its cover again
+    rig.deck.accounts.remember("one", vec![song("a")]);
+    let known = rig.deck.accounts.pooled("one", &["a".into()]);
+    assert!(known[0].cover.is_some());
+}
+
 #[tokio::test]
 async fn songs_an_older_app_sends_play_from_the_chosen_one() {
     let mut phone = Phone::new().await;

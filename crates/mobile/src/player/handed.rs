@@ -553,9 +553,26 @@ impl Deck {
     /// The tracks of `songs` the account `slug` plays. Their covers follow where no device was told them.
     fn dressed(&self, slug: &str, songs: &[Song]) -> Vec<Track> {
         let tracks = playable(&self.accounts, slug, songs);
-        let bare = bare(&tracks);
+        self.ask_covers(slug, bare(&tracks));
+        tracks
+    }
+
+    /// Reads the covers the queue of the last launch lacks. It may have come from another device and been
+    /// written down before they were here.
+    pub(super) fn dress_queue(&self, slug: &str) {
+        let order = &self.order;
+        let past = order.past_uids().zip(order.past());
+        let current = order.current_uid().zip(order.current());
+        let coming = order.upcoming_uids().zip(order.upcoming());
+        let songs = past.chain(current).chain(coming);
+        let own = songs.filter(|(uid, _)| self.owner(uid) == slug);
+        self.ask_covers(slug, bare(own.map(|(_, track)| track)));
+    }
+
+    /// Reads the songs `bare` and puts them into the queue once they are here.
+    fn ask_covers(&self, slug: &str, bare: Vec<String>) {
         if bare.is_empty() {
-            return tracks;
+            return;
         }
         let (accounts, commands) = (self.accounts.clone(), self.commands.clone());
         let slug = slug.to_owned();
@@ -564,7 +581,6 @@ impl Deck {
                 commands.send(Command::Dressed(dressed)).ok();
             }
         });
-        tracks
     }
 
     /// The occurrence in the queue here that another device means, by its `uid`, by its `place` among the

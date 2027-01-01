@@ -1448,6 +1448,7 @@ impl Deck {
             .into_iter()
             .filter_map(|(at, slug)| Some((uids.get(at)?.to_string(), slug)))
             .collect();
+        self.dress_queue(slug);
     }
 
     /// The queue as the next launch takes it up, without the similar tracks.
