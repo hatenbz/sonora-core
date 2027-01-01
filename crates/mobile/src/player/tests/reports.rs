@@ -310,6 +310,21 @@ fn paused_or_not(ids: &[&str], began: i64, playing: bool) -> Command {
 }
 
 #[tokio::test]
+async fn songs_removed_from_the_end_on_another_device_stay_removed() {
+    let mut rig = Rig::new();
+    let own: Vec<String> = (0..100).map(|id| id.to_string()).collect();
+    let own: Vec<&str> = own.iter().map(String::as_str).collect();
+    rig.send(Command::Play {
+        slug: "one".into(),
+        tracks: songs(&own),
+        index: 0,
+        origin: None,
+    });
+    rig.send(comes_back(&own[..90], 7_000));
+    assert_eq!(rig.upcoming(), own[1..90].join(" "));
+}
+
+#[tokio::test]
 async fn a_song_that_loaded_again_is_told_where_it_is() {
     let mut rig = Rig::new();
     rig.album(&["a", "b"], 0).reaches(30);

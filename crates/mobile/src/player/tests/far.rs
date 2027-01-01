@@ -811,6 +811,42 @@ async fn a_pause_on_the_way_reaches_both_devices() {
 }
 
 #[tokio::test]
+async fn a_long_queue_comes_back_whole_after_the_other_device_went_on_in_it() {
+    let names: Vec<_> = (0..100).map(|at| format!("n{at}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let mut phone = Phone::new().await;
+    phone.rig.send(Command::Play {
+        slug: "one".into(),
+        tracks: songs(&names),
+        index: 0,
+        origin: None,
+    });
+    phone.rig.sounds();
+    phone.stage.took();
+    phone.stage.taken();
+    phone.settle().await;
+
+    let there = plays(&names, 2, true);
+    let told = There::new(there.as_ref().unwrap()).state;
+    assert_eq!(told.upcoming.len(), account::MOST_NEXT);
+    phone.stage.found(there);
+    phone.handle.choose(None);
+    phone.settle().await;
+    let (_, current, upcoming) = phone.shown();
+    assert_eq!((&*current, upcoming), ("n2", names[3..].join(" ")));
+
+    // a queue that is another one takes the place of the one here
+    let mut other = names.clone();
+    other.swap(4, 5);
+    phone.stage.took();
+    phone.stage.taken();
+    phone.stage.found(plays(&other, 2, true));
+    phone.handle.choose(None);
+    phone.settle().await;
+    assert_eq!(phone.shown().2, other[3..=52].join(" "));
+}
+
+#[tokio::test]
 async fn music_comes_here_with_its_whole_queue() {
     let mut phone = Phone::new().await;
     let state = Snapshot {

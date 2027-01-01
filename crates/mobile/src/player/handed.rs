@@ -260,6 +260,7 @@ impl Deck {
         if !handed.takes && (self.wants_play || self.listening.is_in()) {
             return;
         }
+        let handed = self.completed(handed);
         let Handed {
             slug,
             state,
@@ -304,6 +305,38 @@ impl Deck {
             self.goes_on = track.id.clone().zip(*began);
         }
         self.fill_up(&handed);
+    }
+
+    /// `handed` with the songs behind the last one it tells of, when this is the queue the phone has as well.
+    /// Another device tells only the first ones of a long queue, so one that comes back would lose the rest.
+    fn completed(&self, mut handed: Handed) -> Handed {
+        let state = &handed.state;
+        // the rest of a collection is read from the provider
+        if state.context.is_some() || state.upcoming.len() != MOST_NEXT {
+            return handed;
+        }
+        let order = &self.order;
+        let rows = order.connect_previous().chain(order.connect_current());
+        let songs = order.tracks().filter(|track| track.provider_id().is_some());
+        let mut own: Vec<_> = songs
+            .zip(rows.chain(order.connect_upcoming()))
+            .filter(|(track, row)| track.playable && self.owner(&row.uid) == handed.slug)
+            .collect();
+        let told: Vec<_> = state.track.iter().chain(&state.upcoming).collect();
+        let same = |own: &[(&Track, QueuedTrack)]| {
+            let mut pairs = own.iter().zip(&told);
+            pairs.all(|((_, own), told)| own.id == told.id)
+        };
+        let Some(at) = own.windows(told.len()).position(same) else {
+            return handed;
+        };
+        let untold = own.split_off(at + told.len());
+        let state = Arc::make_mut(&mut handed.state);
+        for (track, row) in untold {
+            handed.songs.insert(row.id.clone(), track.clone());
+            state.upcoming.push(row);
+        }
+        handed
     }
 
     /// Whether the queue here goes on with every song of `state`, which was told in part, and holds the ones
