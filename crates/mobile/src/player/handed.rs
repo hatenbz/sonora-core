@@ -572,9 +572,12 @@ impl Deck {
     /// Puts the `songs` the account `slug` was asked for into the queue. Another account may have a song of
     /// its own under the same id, and that one stays.
     pub(super) fn dress(&mut self, slug: &str, songs: &HashMap<String, Track>) {
-        let foreign: HashSet<_> = entries(&self.order)
-            .filter(|(uid, _)| self.owner(uid) != slug)
-            .filter_map(|(_, track)| track.id.clone())
+        let queued = entries(&self.order).filter(|(uid, _)| self.owner(uid) != slug);
+        // songs that are not in line right now come back from here
+        let collection = self.order.collection();
+        let collection = collection.filter(|_| self.slug.as_deref() != Some(slug));
+        let foreign: HashSet<_> = (queued.map(|(_, track)| track).chain(collection))
+            .filter_map(|track| track.id.clone())
             .collect();
         self.order.refresh(|id| {
             let own = !foreign.contains(id);

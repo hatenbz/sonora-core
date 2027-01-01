@@ -96,10 +96,19 @@ async fn a_song_of_another_account_keeps_what_it_is_when_covers_arrive() {
         ..song(id)
     };
     let songs = ["a", "b"].map(|id| (id.to_owned(), dressed(id)));
-    rig.send(Command::Dressed("one".into(), songs.into()));
+    let songs = HashMap::from(songs);
+    rig.send(Command::Dressed("one".into(), songs.clone()));
     let order = &rig.deck.order;
     assert!(order.current().unwrap().cover.is_some());
     assert!(order.upcoming().all(|track| track.cover.is_none()));
+
+    // the songs of the other account that are out of the queue stay as well
+    rig.deck.slug = Some("two".into());
+    rig.deck.order.start(super::songs(&["c", "a"]), 0, None);
+    rig.deck.order.clear_upcoming();
+    rig.send(Command::Dressed("one".into(), songs));
+    let mut collection = rig.deck.order.collection();
+    assert!(collection.all(|track| track.cover.is_none()));
 }
 
 #[tokio::test]
