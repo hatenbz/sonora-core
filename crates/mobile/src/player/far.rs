@@ -758,9 +758,14 @@ impl Stage {
             .moving
             .take_if(|moving| moving.to == found.id && (found.playing || !moving.playing));
         let Some(came) = came else { return };
-        let old = state
-            .companion(found.id)
-            .is_some_and(|companion| companion.about.is_none());
+        let mut companions = state.companions.iter_mut();
+        let companion = companions.find(|companion| companion.id == found.id);
+        let about = companion.map(|companion| companion.about.as_mut());
+        let old = matches!(about, Some(None));
+        if let Some(Some(about)) = about {
+            // its own word that it has music can come after the music
+            about.idle = false;
+        }
         match came.from {
             None if state.held => self.let_go(state),
             Some(from) if old => self.outbox.send(Errand::Order(from, Order::Pause)),

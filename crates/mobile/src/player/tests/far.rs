@@ -811,6 +811,33 @@ async fn a_pause_on_the_way_reaches_both_devices() {
 }
 
 #[tokio::test]
+async fn a_paused_queue_stays_here_while_the_other_device_still_reads_it() {
+    let mut phone = Phone::new().await;
+    phone.rig.send(Command::Play {
+        slug: "one".into(),
+        tracks: songs(&["a", "b", "c", "d"]),
+        index: 0,
+        origin: None,
+    });
+    phone.rig.sounds();
+    phone.stage.took();
+    phone.rig.send(Command::Pause);
+    let idle = device(DESK, "desk", vec![login()], true);
+    phone.stage.connected(vec![idle]);
+    phone.handle.choose(Some(DESK));
+    // it knows a part of the songs so far, and says later that it has music
+    phone.stage.found(plays(&["a", "b", "d"], 0, false));
+    phone.settle().await;
+    assert_eq!(phone.rig.upcoming(), "b c d");
+    assert_eq!(phone.shown().2, "b d");
+
+    // the music is left once the device is gone
+    phone.stage.connected(vec![]);
+    phone.settle().await;
+    assert_eq!(phone.rig.upcoming(), "b d");
+}
+
+#[tokio::test]
 async fn a_long_queue_comes_back_whole_after_the_other_device_went_on_in_it() {
     let names: Vec<_> = (0..100).map(|at| format!("n{at}")).collect();
     let names: Vec<_> = names.iter().map(String::as_str).collect();
