@@ -498,6 +498,10 @@ fn http() -> reqwest::Client {
 fn client() -> reqwest::Client {
     tls::builder()
         .timeout(PATIENCE)
+        // the server's pulse keeps the open connection alive, and probes in between would wake a phone's radio
+        .tcp_keepalive(None)
+        .tcp_keepalive_interval(None)
+        .tcp_keepalive_retries(None)
         // a code or the history sent on elsewhere would reach a server nobody signed in to
         .redirect(link::same_host())
         .build()

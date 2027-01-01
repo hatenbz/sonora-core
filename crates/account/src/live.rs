@@ -18,6 +18,9 @@ use crate::{Member, PATIENCE, Refusal, http, send, signed};
 /// How long the server may stay silent before the connection counts as broken. It sends something
 /// every twenty seconds.
 const SILENCE: Duration = Duration::from_secs(50);
+/// How often the server sends something to a device that rests. Every pulse wakes the radio of a phone. Cloudflare ends a
+/// connection that is silent for about two minutes, so it cannot be much longer.
+const REST: Duration = Duration::from_secs(90);
 /// How long the first try to connect anew waits. Every further one waits twice as long.
 const SOON: Duration = Duration::from_secs(1);
 /// The longest wait before a try, which is also how often a server without open connections is asked.
@@ -58,16 +61,18 @@ pub enum News {
     Activity,
 }
 
-/// Tells the news of the account for as long as `member` is signed in on this `kind` of device, and comes back once the device
-/// was signed out from elsewhere. Without `remote` the device takes no part in Sonora Remote: the others neither see it nor what
-/// it plays, and it only hears of the history and of friends. To switch that, drop this and follow anew. A connection that breaks is opened anew. So is one that stands, or a
-/// try to open one, at once when `hurry` is notified, since it may lead through a network that is gone.
-/// [`reconnect`](crate::reconnect) goes first then. Without a connection the history is synced every
-/// minute.
+/// Tells the news of the account for as long as `member` is signed in on this `kind` of device, and comes back once
+/// the device was signed out from elsewhere. Without `remote` the device takes no part in Sonora Remote: the others
+/// neither see it nor what it plays, and it only hears of the history and of friends. A device that `rests` hears of
+/// everything as soon, but finds out later that the connection broke. To switch either, drop this and follow anew. A
+/// connection that breaks is opened anew. So is one that stands, or a try to open one, at once when `hurry` is
+/// notified, since it may lead through a network that is gone. [`reconnect`](crate::reconnect) goes first then.
+/// Without a connection the history is synced every minute.
 pub async fn follow(
     member: &Member,
     kind: &str,
     remote: bool,
+    rests: bool,
     hurry: &Notify,
     mut tell: impl FnMut(News),
 ) {
@@ -82,7 +87,7 @@ pub async fn follow(
             () = std::future::ready(()) => {}
         }
         let mut opened = None;
-        let connection = listen(member, kind, remote, |news| {
+        let connection = listen(member, kind, remote, rests, |news| {
             opened.get_or_insert_with(Instant::now);
             tell(news);
         });
@@ -141,13 +146,17 @@ async fn listen(
     member: &Member,
     kind: &str,
     remote: bool,
+    rests: bool,
     mut tell: impl FnMut(News),
 ) -> Result<()> {
+    let pulse = rests.then_some(REST);
+    let silence = pulse.map_or(SILENCE, |pulse| pulse + SILENCE);
     let asked = http()
         .get(format!("{}/api/live", member.server))
         .bearer_auth(&member.token)
         .query(&[("kind", kind)])
         .query(&[("remote", remote)])
+        .query(&[("pulse", pulse.map(|pulse| pulse.as_secs()))])
         // a proxy that compresses the events may hold them back until the connection ends
         .header(CACHE_CONTROL, "no-transform")
         .timeout(FOREVER);
@@ -166,7 +175,7 @@ async fn listen(
     tell(News::Open);
     let mut events = Events::default();
     loop {
-        let bytes = timeout(SILENCE, answer.chunk())
+        let bytes = timeout(silence, answer.chunk())
             .await
             .context("the server went silent")?
             .context("the connection broke")?;
@@ -369,7 +378,7 @@ mod tests {
         let (hurry, opened) = (Notify::new(), Notify::new());
         // from before the first connection, which it does not break
         hurry.notify_one();
-        let following = follow(&member, "phone", true, &hurry, |news| {
+        let following = follow(&member, "phone", true, false, &hurry, |news| {
             if news == News::Open {
                 opened.notify_one();
             }
@@ -401,7 +410,7 @@ mod tests {
             }
             String::from_utf8(asked).unwrap().to_lowercase()
         };
-        let (_, asked) = tokio::join!(listen(&member, "phone", true, |_| {}), serving);
+        let (_, asked) = tokio::join!(listen(&member, "phone", true, false, |_| {}), serving);
         assert!(asked.contains("\r\ncache-control: no-transform\r\n"));
     }
 
@@ -423,7 +432,7 @@ mod tests {
             let mut heard = Vec::new();
             let serving = async { drop(answer(&listener, &format!("{live}{events}")).await) };
             let (ended, ()) = tokio::join!(
-                listen(&member, "phone", remote, |news| heard.push(news)),
+                listen(&member, "phone", remote, false, |news| heard.push(news)),
                 serving
             );
             ended.unwrap();
@@ -451,7 +460,7 @@ mod tests {
         let (listener, member) = server().await;
         let (hurry, opened, told) = (Notify::new(), Notify::new(), Notify::new());
         let mut gone = false;
-        let following = follow(&member, "phone", true, &hurry, |news| match news {
+        let following = follow(&member, "phone", true, false, &hurry, |news| match news {
             News::Open => opened.notify_one(),
             News::Devices(devices) => gone = devices.is_empty(),
             News::Elsewhere(None) => {
@@ -484,7 +493,7 @@ mod tests {
         let (listener, member) = server().await;
         let (hurry, opened) = (Notify::new(), Notify::new());
         let tries = Cell::new(0);
-        let following = follow(&member, "phone", true, &hurry, |news| match news {
+        let following = follow(&member, "phone", true, false, &hurry, |news| match news {
             News::Open => opened.notify_one(),
             // told after every try that failed
             News::History => tries.set(tries.get() + 1),
@@ -510,7 +519,7 @@ mod tests {
         let (listener, member) = server().await;
         let address = listener.local_addr().unwrap();
         let (hurry, opened, tried) = (Notify::new(), Notify::new(), Notify::new());
-        let following = follow(&member, "phone", true, &hurry, |news| match news {
+        let following = follow(&member, "phone", true, false, &hurry, |news| match news {
             News::Open => opened.notify_one(),
             News::History => tried.notify_one(),
             news => panic!("told of a short gap: {news:?}"),
@@ -545,7 +554,7 @@ mod tests {
         const LIVE: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
         let (listener, member) = server().await;
         let (hurry, opened, tried) = (Notify::new(), Notify::new(), Notify::new());
-        let following = follow(&member, "phone", true, &hurry, |news| match news {
+        let following = follow(&member, "phone", true, false, &hurry, |news| match news {
             News::Open => opened.notify_one(),
             // told after every try that failed
             News::History => tried.notify_one(),
@@ -574,7 +583,7 @@ mod tests {
         let (listener, member) = server().await;
         let missing = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
         let (ended, _stream) = tokio::join!(
-            listen(&member, "phone", true, |_| {}),
+            listen(&member, "phone", true, false, |_| {}),
             answer(&listener, missing)
         );
         assert!(ended.is_err() && is_old(&member.server));

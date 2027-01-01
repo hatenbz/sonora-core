@@ -33,6 +33,10 @@ static WEBSOCKET: LazyLock<Option<Arc<ClientConfig>>> = LazyLock::new(|| {
     Some(Arc::new(config))
 });
 
+/// How long a phone's connection is silent before the system probes whether it still stands. reqwest's fifteen seconds would
+/// keep the radio awake for as long as a connection waits in the pool after a song was fetched.
+const PROBE: Duration = Duration::from_secs(60);
+
 type Loaded = Result<Arc<dyn ServerCertVerifier>, rustls::Error>;
 
 /// The platform verifier, made the first time a handshake needs it. It is made again when it
@@ -64,6 +68,10 @@ pub fn client() -> reqwest::Client {
 )]
 pub fn builder() -> reqwest::ClientBuilder {
     let builder = reqwest::Client::builder();
+    let builder = match cfg!(any(target_os = "ios", target_os = "android")) {
+        true => builder.tcp_keepalive(PROBE),
+        false => builder,
+    };
     match CONFIG.as_ref() {
         Some(config) => builder.use_preconfigured_tls(config.clone()),
         None => builder,
