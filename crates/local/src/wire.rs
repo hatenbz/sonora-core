@@ -7,11 +7,12 @@ use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::ape::{APE_PICTURE_TYPES, ApeTag};
+use lofty::file::{AudioFile, TaggedFile, TaggedFileExt};
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::Accessor;
 use lofty::probe::Probe;
-use lofty::tag::{ItemKey, Tag};
+use lofty::tag::{ItemKey, ItemValue, Tag, TagType};
 use music::{
     Album, ArtistRef, Credit, ItemId, LOCAL_ALBUM_PREFIX, LOCAL_ARTIST_PREFIX, LOCAL_TRACK_PREFIX,
     MusicBrainzRelease, ReleaseType, Track, TrackId, TrackMeta, UNKNOWN_ARTIST,
@@ -687,7 +688,9 @@ pub fn track_from_file(
         })
         .unwrap_or(0);
 
-    let mut cover = extract_cover(tag, cache_dir);
+    let mut cover = tagged
+        .as_ref()
+        .and_then(|file| cover_from_tags(file, cache_dir));
     if cover.is_none()
         && let Some(ref fb) = fallback
         && let Some((ref data, ref mime)) = fb.cover_data
@@ -995,6 +998,71 @@ pub(super) fn is_embedded(cover: &str, cache_dir: &Path) -> bool {
     cover.starts_with(&prefix)
 }
 
+/// The picture embedded in the file at `path`, copied into the cache, or `None` when the file
+/// has none or its tags cannot be read. Reading the tag alone is enough for the tag editor's
+/// preview, so no track is built from the file and no fallback metadata probe is run.
+pub(super) fn embedded_cover(path: &Path, cache_dir: &Path) -> Option<String> {
+    let tagged = Probe::open(path).ok()?.read().ok()?;
+    cover_from_tags(&tagged, cache_dir)
+}
+
+/// The first embedded picture any of a file's tags holds, copied into the cache: the
+/// primary tag's picture when it has one, otherwise the remaining tags in file order. A
+/// file can carry its picture in a secondary tag (an ID3v2 tag on a FLAC whose Vorbis
+/// comments lead), which a primary-tag-only read misses.
+fn cover_from_tags(tagged: &TaggedFile, cache_dir: &Path) -> Option<String> {
+    let primary = tagged.primary_tag().or_else(|| tagged.first_tag());
+    let rest = tagged
+        .tags()
+        .iter()
+        .filter(|tag| !primary.is_some_and(|held| std::ptr::eq(*tag, held)));
+    primary
+        .iter()
+        .copied()
+        .chain(rest)
+        .find_map(|tag| extract_cover(Some(tag), cache_dir).or_else(|| ape_cover(tag, cache_dir)))
+}
+
+/// The front (or first) cover among an APE tag's binary items, copied into the cache.
+fn ape_cover(tag: &Tag, cache_dir: &Path) -> Option<String> {
+    if tag.tag_type() != TagType::Ape {
+        return None;
+    }
+    let ape = ApeTag::from(tag.clone());
+    let mut keys = vec!["Cover Art (Front)"];
+    keys.extend(
+        APE_PICTURE_TYPES
+            .iter()
+            .copied()
+            .filter(|key| *key != "Cover Art (Front)"),
+    );
+    keys.iter().find_map(|key| {
+        let ItemValue::Binary(bytes) = ape.get(key)?.value() else {
+            return None;
+        };
+        match Picture::from_ape_bytes(key, bytes) {
+            Ok(picture) => cache_picture(&picture, cache_dir),
+            // Lofty 0.26.0's APE picture parser rejects WebP, which the editor can embed.
+            Err(_) => {
+                let data = ape_image_bytes(bytes)?;
+                is_webp(data).then(|| cache_image_data(data, "webp", cache_dir))?
+            }
+        }
+    })
+}
+
+/// The image bytes of an APE cover item, after its NUL-terminated description.
+fn ape_image_bytes(bytes: &[u8]) -> Option<&[u8]> {
+    let split = bytes.iter().position(|&byte| byte == 0)?;
+    let data = &bytes[split + 1..];
+    (!data.is_empty()).then_some(data)
+}
+
+/// Whether `data` carries a RIFF/WEBP header.
+fn is_webp(data: &[u8]) -> bool {
+    data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP"
+}
+
 /// The picture in a file's tag, the front cover first, copied into the cache.
 fn extract_cover(tag: Option<&Tag>, cache_dir: &Path) -> Option<String> {
     let picture = tag.and_then(|tag| {
@@ -1012,6 +1080,7 @@ fn cache_picture(picture: &Picture, cache_dir: &Path) -> Option<String> {
         Some(MimeType::Gif) => "gif",
         Some(MimeType::Bmp) => "bmp",
         Some(MimeType::Tiff) => "tiff",
+        Some(MimeType::Unknown(mime)) if mime.eq_ignore_ascii_case("image/webp") => "webp",
         _ => "jpg",
     };
 
@@ -1031,6 +1100,8 @@ fn cache_image_data(data: &[u8], media_type_or_ext: &str, cache_dir: &Path) -> O
         "bmp"
     } else if media_type_or_ext.contains("tiff") {
         "tiff"
+    } else if media_type_or_ext.contains("webp") {
+        "webp"
     } else {
         "jpg"
     };

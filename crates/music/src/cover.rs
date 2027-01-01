@@ -15,6 +15,9 @@ use image::{DynamicImage, ImageReader};
 /// The largest picture Sonora reads before cropping, so a huge photo fails quickly instead of
 /// holding hundreds of megabytes while it decodes.
 const MAX_SOURCE: u64 = 40 * 1024 * 1024;
+/// The largest picture a tag edit may embed in a track's file. Kept well below the 16 MiB
+/// lofty can reliably read tags with and FLAC allows a metadata block.
+pub const MAX_EMBEDDED_COVER: u64 = 10 * 1024 * 1024;
 /// How many bytes of a file are enough to tell what kind of picture it is.
 const SNIFF: u64 = 64;
 /// The JPEG qualities tried in turn until the cover fits a provider's byte limit.
@@ -93,12 +96,13 @@ pub fn unusable(error: &anyhow::Error) -> Option<Unusable> {
 }
 
 /// Checks a file by its size and first bytes, without decoding it, so a wrong pick is
-/// refused at once.
-pub fn check_file(path: &Path) -> Result<(), Unusable> {
+/// refused at once. A picture to embed in a track's tags must also fit `MAX_EMBEDDED_COVER`,
+/// so the tags it lands in stay readable afterwards.
+pub fn check_file(path: &Path, embedded: bool) -> Result<(), Unusable> {
     let size = std::fs::metadata(path)
         .map_err(|_| Unusable::Unopenable)?
         .len();
-    if size > MAX_SOURCE {
+    if size > MAX_SOURCE || embedded && size > MAX_EMBEDDED_COVER {
         return Err(Unusable::TooLarge);
     }
     let mut head = Vec::new();
