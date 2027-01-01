@@ -419,17 +419,30 @@ impl Deck {
         }
     }
 
-    /// Reads what the queue of `handed` lacks here: the songs that were not told and the rest of the
-    /// collection it plays from.
+    /// Reads what the queue of `handed` lacks here: the covers, the songs that were not told and the rest of
+    /// the collection it plays from.
     fn fill_up(&mut self, handed: &Handed) {
         self.reading += 1;
-        let (state, songs) = (handed.state.clone(), handed.songs.clone());
-        if state.context.is_none() && state.tracks().all(|row| songs.contains_key(&row.id)) {
+        let (state, mut songs) = (handed.state.clone(), handed.songs.clone());
+        let whole =
+            state.context.is_none() && state.tracks().all(|row| songs.contains_key(&row.id));
+        let bare = bare(songs.values());
+        if whole && bare.is_empty() {
             return;
         }
         let (number, slug) = (self.reading, handed.slug.clone());
         let (accounts, commands) = (self.accounts.clone(), self.commands.clone());
         tokio::spawn(async move {
+            // the covers go first, since the queue that is read next is made of the same songs
+            if !bare.is_empty()
+                && let Some(dressed) = dress(&accounts, &slug, &bare).await
+            {
+                songs.extend(dressed.clone());
+                commands.send(Command::Dressed(dressed)).ok();
+            }
+            if whole {
+                return;
+            }
             let filled = caught(async {
                 let signed = timeout(OPEN_PATIENCE, accounts.arrived(&slug)).await??;
                 read(&signed, state, songs).await
@@ -537,27 +550,18 @@ impl Deck {
         })
     }
 
-    /// The tracks of `songs` the account `slug` plays. No device is told the covers of a listener's own server,
-    /// so those are asked for there.
+    /// The tracks of `songs` the account `slug` plays. Their covers follow where no device was told them.
     fn dressed(&self, slug: &str, songs: &[Song]) -> Vec<Track> {
         let tracks = playable(&self.accounts, slug, songs);
-        let bare: Vec<_> = tracks
-            .iter()
-            .filter(|track| track.cover.is_none())
-            .filter_map(|track| track.provider_id().map(str::to_owned))
-            .collect();
+        let bare = bare(&tracks);
         if bare.is_empty() {
             return tracks;
         }
         let (accounts, commands) = (self.accounts.clone(), self.commands.clone());
         let slug = slug.to_owned();
         tokio::spawn(async move {
-            let read = caught(async { accounts.signed(&slug)?.api.tracks_by_id(&bare).await });
-            match read.await {
-                Ok(songs) => {
-                    commands.send(Command::Dressed(songs)).ok();
-                }
-                Err(error) => log::warn!("connect: cannot look up queued songs: {error:#}"),
+            if let Some(dressed) = dress(&accounts, &slug, &bare).await {
+                commands.send(Command::Dressed(dressed)).ok();
             }
         });
         tracks
@@ -586,6 +590,35 @@ impl Deck {
         match told.get(gap) {
             Some(at) => *at,
             None => told.last().map_or(0, |last| last + 1),
+        }
+    }
+}
+
+/// The ids of the songs of `tracks` without a cover. No device is told the covers of a listener's own server,
+/// so those are asked for there.
+fn bare<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> Vec<String> {
+    tracks
+        .into_iter()
+        .filter(|track| track.cover.is_none())
+        .filter_map(|track| track.provider_id().map(str::to_owned))
+        .collect()
+}
+
+/// Reads the songs `bare` as the account `slug` has them and keeps them for the next time. Nothing when it
+/// cannot be asked.
+async fn dress(accounts: &Accounts, slug: &str, bare: &[String]) -> Option<HashMap<String, Track>> {
+    let read = caught(async {
+        let signed = timeout(OPEN_PATIENCE, accounts.arrived(slug)).await??;
+        signed.api.tracks_by_id(bare).await
+    });
+    match read.await {
+        Ok(songs) => {
+            accounts.remember(slug, songs.values().cloned().collect());
+            Some(songs)
+        }
+        Err(error) => {
+            log::warn!("connect: cannot read the covers of songs: {error:#}");
+            None
         }
     }
 }

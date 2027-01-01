@@ -40,6 +40,29 @@ async fn a_player_that_is_handed_over_goes_on_as_it_was() {
     assert!(upcoming.starts_with('d'), "{upcoming}");
 }
 
+/// No device tells the covers of a listener's own server, so the phone asks that server for them. They stay when
+/// the songs played before, which it is not told of, are read after them.
+#[tokio::test]
+async fn songs_that_are_handed_over_get_their_covers_here() {
+    for index in [0, 1] {
+        let mut phone = Phone::new().await;
+        let state = Snapshot {
+            context: None,
+            ..from_album(&["a", "b", "c"], index)
+        };
+        phone.handle.obey(start(state));
+        phone.settle().await;
+        let order = &phone.rig.deck.order;
+        let covers: Vec<_> = (order.past().chain(order.current()))
+            .chain(order.upcoming())
+            .map(|track| track.cover.as_deref().unwrap_or_default())
+            .collect();
+        let own = ["a", "b", "c"].map(|id| format!("https://own.server/{id}"));
+        assert_eq!(covers, own, "from {index}");
+        assert!(phone.handle.playback().track.unwrap().cover.is_some());
+    }
+}
+
 #[tokio::test]
 async fn songs_an_older_app_sends_play_from_the_chosen_one() {
     let mut phone = Phone::new().await;
